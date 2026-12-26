@@ -28,6 +28,10 @@ export interface CrmSessionPayload {
 function getSessionSecret(): string {
   const s = String(process.env.CRM_SESSION_SECRET || '').trim();
   if (s) return s;
+  const sso = String(process.env.AMDARI_SSO_SECRET || '').trim();
+  if (sso) {
+    return crypto.createHash('sha256').update(`${sso}:amdari-crm-session`).digest('hex');
+  }
   if (process.env.NODE_ENV !== 'production') {
     return 'amdari-crm-local-session-secret';
   }

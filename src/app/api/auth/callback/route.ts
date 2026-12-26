@@ -104,6 +104,10 @@ export async function GET(req: NextRequest) {
     return response;
   } catch (err) {
     console.error('Auth callback CRM session error:', err);
-    return errorRedirect('Verified Amdari Comms login, but failed to initialize your CRM session.');
+    const reason = err instanceof Error ? err.message : String(err);
+    const safeReason = reason.replace(/-----BEGIN[^-]+-----[\s\S]*?-----END[^-]+-----/g, '[key]').slice(0, 140);
+    return errorRedirect(
+      `Verified Amdari Comms login, but failed to initialize your CRM session (${safeReason || 'unknown error'}).`
+    );
   }
 }

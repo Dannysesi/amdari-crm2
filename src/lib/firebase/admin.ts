@@ -1,4 +1,4 @@
-import { cert, getApps, initializeApp, type App } from 'firebase-admin/app';
+import { cert, getApps, initializeApp, type App, type ServiceAccount } from 'firebase-admin/app';
 import { getFirestore, type Firestore } from 'firebase-admin/firestore';
 
 let cachedApp: App | null = null;
@@ -23,9 +23,20 @@ export function getFirebaseApp(): App {
   }
 
   if (process.env.FIREBASE_SERVICE_ACCOUNT_KEY) {
-    const parsed = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_KEY);
+    let raw = process.env.FIREBASE_SERVICE_ACCOUNT_KEY.trim();
+    if ((raw.startsWith("'") && raw.endsWith("'")) || (raw.startsWith('"') && raw.endsWith('"'))) {
+      raw = raw.slice(1, -1).trim();
+    }
+    const parsed = JSON.parse(raw) as {
+      project_id?: string;
+      client_email?: string;
+      private_key?: string;
+    };
+    if (typeof parsed.private_key === 'string') {
+      parsed.private_key = parsed.private_key.replace(/\\n/g, '\n');
+    }
     cachedApp = initializeApp({
-      credential: cert(parsed),
+      credential: cert(parsed as unknown as ServiceAccount),
     });
     return cachedApp;
   }
