@@ -435,10 +435,10 @@ export function createBiController({ getBoot, getLeads, getRole, getCanClose, cl
           <label class="small muted" style="display:block;margin:12px 0">Programme information (JSON object: programme name → approved text)
             <textarea class="field" name="programme_info" style="width:100%;min-height:90px;font-family:monospace;font-size:12.5px">${esc(JSON.stringify(progInfo, null, 2))}</textarea>
           </label>
-          <label class="small muted" style="display:block;margin:12px 0">Upcoming sessions (JSON array of { title, start_at, label }; past sessions are never sent to the agent)
+          <label class="small muted" style="display:block;margin:12px 0">Upcoming sessions (JSON array of { title, start_at, label } or recurring { title, recurrence: { frequency, days, time/times, timezone }, label })
             <textarea class="field" name="upcoming_sessions" style="width:100%;min-height:90px;font-family:monospace;font-size:12.5px">${esc(JSON.stringify(sessions, null, 2))}</textarea>
           </label>
-          ${sessions.length ? `<div class="small muted" style="margin-bottom:10px">Future sessions active: ${sessions.filter((x) => Date.parse(x.start_at) > nowMs).length} of ${sessions.length}</div>` : ''}
+          ${sessions.length ? `<div class="small muted" style="margin-bottom:10px">Active sessions: ${sessions.filter((x) => (x && x.recurrence && (x.recurrence.frequency === 'daily' || x.recurrence.frequency === 'weekly')) || (x && Date.parse(x.start_at) > nowMs)).length} of ${sessions.length}</div>` : ''}
           <p class="small muted">UK and Europe calls run ${esc(s.eu_start)} to ${esc(s.eu_end)} Nigerian time. Every call also requires 09:00–20:00 in every timezone mapped to the phone number. The US and Canada stay switched off until Amdari's lawyer approves the consent wording.</p>
           <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">
             <button class="btn" type="submit">Save settings</button>

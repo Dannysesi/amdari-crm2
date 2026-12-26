@@ -1,22 +1,22 @@
 import { NextResponse } from 'next/server';
 import { isFirebaseConfigured } from '@/lib/firebase/admin';
-import { loadCrmSnapshot } from '@/lib/db/crm-store';
+import { countLeads, loadCrmMeta } from '@/lib/db/crm-store';
 
 export async function GET() {
   try {
-    const snap = await loadCrmSnapshot();
+    const [meta, leadsCount] = await Promise.all([loadCrmMeta(), countLeads()]);
     return NextResponse.json({
       ok: true,
       app: 'amdari-crm',
-      backend: snap.backend,
+      backend: meta.backend,
       firebaseConfigured: isFirebaseConfigured(),
       ssoConfigured: Boolean(process.env.AMDARI_COMMS_URL),
       zapierConfigured: Boolean(process.env.ZAPIER_WEBHOOK_SECRET),
       counts: {
-        users: snap.users.length,
-        leads: snap.leads.length,
-        webhooks: snap.webhooks.length,
-        campaigns: snap.campaigns.length,
+        users: meta.users.length,
+        leads: leadsCount,
+        webhooks: meta.webhooks.length,
+        campaigns: meta.campaigns.length,
       },
     });
   } catch (err) {

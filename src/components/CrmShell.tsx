@@ -15,6 +15,7 @@ interface BootResponse {
   };
   users?: unknown[];
   leads?: unknown[];
+  nextCursor?: string | null;
   webhooks?: unknown[];
   campaigns?: unknown[];
   settings?: unknown;
@@ -25,6 +26,7 @@ export default function CrmShell() {
   const [status, setStatus] = useState<'loading' | 'auth' | 'ready'>('loading');
   const [boot, setBoot] = useState<BootResponse | null>(null);
   const [authError, setAuthError] = useState('');
+  const [loadingMsg, setLoadingMsg] = useState('Checking your Amdari Comms session...');
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -35,20 +37,49 @@ export default function CrmShell() {
     }
 
     let cancelled = false;
-    fetch('/api/crm/bootstrap', { cache: 'no-store' })
-      .then(async (res) => {
+    (async () => {
+      try {
+        const res = await fetch('/api/crm/bootstrap?chunked=1&limit=2000', { cache: 'no-store' });
         const data = (await res.json()) as BootResponse;
         if (cancelled) return;
         if (!res.ok || data.needsSignIn || !data.ok) {
           setStatus('auth');
           return;
         }
-        setBoot(data);
+
+        const allLeads = Array.isArray(data.leads) ? [...data.leads] : [];
+        let cursor = data.nextCursor || null;
+
+        while (cursor && !cancelled) {
+          setLoadingMsg(`Loading CRM pipeline (${allLeads.length.toLocaleString()} leads loaded)...`);
+          const pageRes = await fetch(
+            `/api/crm/leads?limit=2000&after=${encodeURIComponent(cursor)}`,
+            { cache: 'no-store' }
+          );
+          if (!pageRes.ok) {
+            throw new Error(`Failed loading leads page (${pageRes.status})`);
+          }
+          const pageData = (await pageRes.json()) as {
+            ok?: boolean;
+            leads?: unknown[];
+            nextCursor?: string | null;
+          };
+          if (!pageData.ok) {
+            throw new Error('Failed loading leads page');
+          }
+          if (Array.isArray(pageData.leads)) {
+            allLeads.push(...pageData.leads);
+          }
+          cursor = pageData.nextCursor || null;
+        }
+
+        if (cancelled) return;
+        setBoot({ ...data, leads: allLeads, nextCursor: null });
         setStatus('ready');
-      })
-      .catch(() => {
+      } catch {
         if (!cancelled) setStatus('auth');
-      });
+      }
+    })();
 
     return () => {
       cancelled = true;
@@ -90,7 +121,7 @@ export default function CrmShell() {
           </div>
           <h1 style={{ fontSize: '22px', color: '#fff', margin: '0 0 6px' }}>Amdari CRM</h1>
           <p style={{ margin: 0, color: '#A8BCC2', fontSize: '13.5px' }}>
-            Checking your Amdari Comms session...
+            {loadingMsg}
           </p>
         </div>
       </div>

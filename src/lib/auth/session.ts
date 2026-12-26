@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { cookies } from 'next/headers';
-import { loadCrmSnapshot, saveUser, type CrmUser } from '@/lib/db/crm-store';
+import { loadCrmMeta, saveUser, type CrmUser } from '@/lib/db/crm-store';
 
 export const CRM_SESSION_COOKIE = 'amdari_crm_session';
 export const CRM_STATE_COOKIE = 'amdari_crm_sso_state';
@@ -87,7 +87,7 @@ function normName(s: string): string {
 export async function matchOrProvisionCrmUser(
   member: CommsMemberProfile
 ): Promise<CrmUser | null> {
-  const snap = await loadCrmSnapshot();
+  const snap = await loadCrmMeta();
   const emailLow = String(member.email || '').toLowerCase().trim();
   const memberNameNorm = normName(member.name);
   const firstNorm = normName(member.firstName || member.name.split(/\s+/)[0] || '');
@@ -108,13 +108,21 @@ export async function matchOrProvisionCrmUser(
   }
 
   if (matched) {
+    const nextEmail = member.email || matched.email;
+    const nextThumb = member.thumb || matched.thumb || '';
+    const changed =
+      matched.commsMemberId !== member.id ||
+      matched.email !== nextEmail ||
+      (matched.thumb || '') !== nextThumb;
     const updated: CrmUser = {
       ...matched,
       commsMemberId: member.id,
-      email: member.email || matched.email,
-      thumb: member.thumb || matched.thumb || '',
+      email: nextEmail,
+      thumb: nextThumb,
     };
-    await saveUser(updated);
+    if (changed) {
+      await saveUser(updated);
+    }
     return updated;
   }
 

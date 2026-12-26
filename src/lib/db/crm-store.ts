@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { FieldPath } from 'firebase-admin/firestore';
 import { getAdminFirestore, isFirebaseConfigured } from '@/lib/firebase/admin';
 
 export type CrmRole =
@@ -527,4 +528,109 @@ export async function appendWebhookLog(log: CrmWebhookLog): Promise<void> {
     return;
   }
   await getAdminFirestore().collection('crm_webhooks').doc(log.id).set(stripUndefined(log));
+}
+
+/**
+ * Strip empty top-level values so client wire payloads stay compact;
+ * `hydrateLead()` on the client restores all defaults cleanly.
+ */
+export function compactLead(lead: CrmLead): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(lead)) {
+    if (v === undefined || v === null || v === '' || v === false) continue;
+    if (Array.isArray(v) && v.length === 0) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+export type CrmMetaSnapshot = Omit<CrmSnapshot, 'leads'>;
+
+export async function loadCrmMeta(): Promise<CrmMetaSnapshot> {
+  if (!isFirebaseConfigured()) {
+    const full = await loadCrmSnapshot();
+    return {
+      backend: full.backend,
+      users: full.users,
+      webhooks: full.webhooks,
+      campaigns: full.campaigns,
+      settings: full.settings,
+    };
+  }
+
+  const db = getAdminFirestore();
+  const [usersSnap, webhooksSnap, campSnap, settingsSnap] = await Promise.all([
+    db.collection('crm_users').get(),
+    db.collection('crm_webhooks').orderBy('d', 'desc').limit(150).get(),
+    db.collection('crm_campaigns').get(),
+    db.collection('crm_settings').doc('main').get(),
+  ]);
+
+  if (usersSnap.empty || campSnap.empty || !settingsSnap.exists) {
+    const seeded = await loadCrmSnapshot();
+    return {
+      backend: seeded.backend,
+      users: seeded.users,
+      webhooks: seeded.webhooks,
+      campaigns: seeded.campaigns,
+      settings: seeded.settings,
+    };
+  }
+
+  return {
+    backend: 'firestore',
+    users: usersSnap.docs.map((d) => d.data() as CrmUser),
+    webhooks: webhooksSnap.docs.map((d) => d.data() as CrmWebhookLog),
+    campaigns: campSnap.docs.map((d) => d.data() as CrmCampaign),
+    settings: { ...DEFAULT_SETTINGS, ...(settingsSnap.data() as Partial<CrmSettings>) },
+  };
+}
+
+export async function loadLeadById(leadId: string): Promise<CrmLead | null> {
+  if (!leadId) return null;
+  if (!isFirebaseConfigured()) {
+    const db = await readLocalDb();
+    return db.leads.find((x) => x.id === leadId) || null;
+  }
+  const snap = await getAdminFirestore().collection('crm_leads').doc(leadId).get();
+  return snap.exists ? (snap.data() as CrmLead) : null;
+}
+
+export async function countLeads(): Promise<number> {
+  if (!isFirebaseConfigured()) {
+    const db = await readLocalDb();
+    return db.leads.length;
+  }
+  const agg = await getAdminFirestore().collection('crm_leads').count().get();
+  return agg.data().count;
+}
+
+export async function loadLeadsPage(
+  limit: number,
+  afterId?: string
+): Promise<{ leads: CrmLead[]; nextCursor: string | null }> {
+  const safeLimit = Math.max(100, Math.min(4000, Math.floor(limit) || 2000));
+  if (!isFirebaseConfigured()) {
+    const db = await readLocalDb();
+    const sorted = [...db.leads].sort((a, b) => a.id.localeCompare(b.id));
+    const startIdx = afterId ? sorted.findIndex((x) => x.id > afterId) : 0;
+    const slice = startIdx < 0 ? [] : sorted.slice(startIdx, startIdx + safeLimit);
+    const hasMore = startIdx >= 0 && startIdx + safeLimit < sorted.length;
+    return {
+      leads: slice,
+      nextCursor: hasMore && slice.length ? slice[slice.length - 1].id : null,
+    };
+  }
+
+  let q = getAdminFirestore()
+    .collection('crm_leads')
+    .orderBy(FieldPath.documentId())
+    .limit(safeLimit);
+  if (afterId) {
+    q = q.startAfter(afterId);
+  }
+  const snap = await q.get();
+  const leads = snap.docs.map((d) => d.data() as CrmLead);
+  const nextCursor = snap.docs.length === safeLimit ? snap.docs[snap.docs.length - 1].id : null;
+  return { leads, nextCursor };
 }

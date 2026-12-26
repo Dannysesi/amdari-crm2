@@ -11,7 +11,9 @@ import {
   appendWebhookLog,
   deleteLead,
   deleteUser,
+  loadCrmMeta,
   loadCrmSnapshot,
+  loadLeadById,
   saveCampaign,
   saveLead,
   saveLeadsBatch,
@@ -33,10 +35,10 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ ok: false, needsSignIn: true }, { status: 401 });
   }
 
-  const snap = await loadCrmSnapshot();
+  const meta = await loadCrmMeta();
   const me =
-    snap.users.find((u) => u.active && u.id === session.userId) ||
-    snap.users.find((u) => u.active && u.commsMemberId === session.commsMemberId);
+    meta.users.find((u) => u.active && u.id === session.userId) ||
+    meta.users.find((u) => u.active && u.commsMemberId === session.commsMemberId);
 
   if (!me) {
     return NextResponse.json({ ok: false, needsSignIn: true }, { status: 401 });
@@ -54,7 +56,7 @@ export async function POST(req: NextRequest) {
       if (!lead || !lead.id) {
         return NextResponse.json({ ok: false, error: 'Missing lead.' }, { status: 400 });
       }
-      const prev = snap.leads.find((x) => x.id === lead.id);
+      const prev = isDispatchEnabled() ? await loadLeadById(lead.id) : null;
       const nowIso = new Date().toISOString();
       const eventsToDispatch: Array<Record<string, unknown>> = [];
 
@@ -68,7 +70,7 @@ export async function POST(req: NextRequest) {
             event: 'lead.created',
             event_id: evId,
             occurred_at: nowIso,
-            lead: buildLeadPayload(lead, snap.campaigns, eligibleAt),
+            lead: buildLeadPayload(lead, meta.campaigns, eligibleAt),
           };
           lead.aiDispatch = {
             status: 'pending',
@@ -133,6 +135,7 @@ export async function POST(req: NextRequest) {
       if (!isAdmin && !me.bi) {
         return NextResponse.json({ ok: false, error: 'Only admins and BI can trigger test leads.' }, { status: 403 });
       }
+      const snap = await loadCrmSnapshot();
       const res = await processZapierWebhook(payload, snap);
       return NextResponse.json(res);
     }
@@ -190,6 +193,7 @@ export async function POST(req: NextRequest) {
       }
       const fromId = String(payload.fromId || '');
       const toId = String(payload.toId || '');
+      const snap = await loadCrmSnapshot();
       const fromU = snap.users.find((u) => u.id === fromId);
       const toU = snap.users.find((u) => u.id === toId);
       if (!fromU || !toU || fromU.id === toU.id) {
@@ -232,8 +236,8 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ ok: false, error: 'Only Super Admins can change CRM rules and targets.' }, { status: 403 });
       }
       const next = {
-        ...snap.settings,
-        ...(payload.settings as Partial<typeof snap.settings>),
+        ...meta.settings,
+        ...(payload.settings as Partial<typeof meta.settings>),
       };
       await saveSettings(next);
       return NextResponse.json({ ok: true, settings: next });

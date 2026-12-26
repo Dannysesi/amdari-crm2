@@ -40,6 +40,13 @@ export async function GET(req: NextRequest) {
     return errorRedirect('AMDARI_SSO_SECRET is not configured.');
   }
 
+  let data: {
+    ok?: boolean;
+    error?: string;
+    member?: CommsMemberProfile;
+  };
+  let exchangeOk = false;
+
   try {
     const exchangeRes = await fetch(`${commsUrl}/api/sso/exchange`, {
       method: 'POST',
@@ -54,16 +61,22 @@ export async function GET(req: NextRequest) {
       cache: 'no-store',
     });
 
-    const data = (await exchangeRes.json()) as {
+    exchangeOk = exchangeRes.ok;
+    data = (await exchangeRes.json()) as {
       ok?: boolean;
       error?: string;
       member?: CommsMemberProfile;
     };
+  } catch (err) {
+    console.error('Auth callback Comms exchange error:', err);
+    return errorRedirect('Could not reach Amdari Comms to verify sign-in.');
+  }
 
-    if (!exchangeRes.ok || !data.ok || !data.member) {
-      return errorRedirect(data.error || 'Could not verify Amdari Comms session.');
-    }
+  if (!exchangeOk || !data.ok || !data.member) {
+    return errorRedirect(data.error || 'Could not verify Amdari Comms session.');
+  }
 
+  try {
     const crmUser = await matchOrProvisionCrmUser(data.member);
     if (!crmUser) {
       return errorRedirect(
@@ -90,7 +103,7 @@ export async function GET(req: NextRequest) {
     });
     return response;
   } catch (err) {
-    console.error('Auth callback error:', err);
-    return errorRedirect('Could not reach Amdari Comms to verify sign-in.');
+    console.error('Auth callback CRM session error:', err);
+    return errorRedirect('Verified Amdari Comms login, but failed to initialize your CRM session.');
   }
 }
