@@ -33,6 +33,7 @@ export async function GET(req: NextRequest) {
       users: meta.users.filter((u) => u.active),
       leads: page.leads.map((l) => compactLead(sanitizeLeadForUser(l, me, meta.settings))),
       nextCursor: page.nextCursor,
+      deletedIds: page.deletedIds || [],
       webhooks: isSuper || me.bi ? meta.webhooks : [],
       campaigns: meta.campaigns,
       settings: meta.settings,

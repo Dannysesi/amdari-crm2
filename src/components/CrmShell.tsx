@@ -14,8 +14,9 @@ interface BootResponse {
     title: string;
   };
   users?: unknown[];
-  leads?: unknown[];
+  leads?: Array<{ id?: string }>;
   nextCursor?: string | null;
+  deletedIds?: string[];
   webhooks?: unknown[];
   campaigns?: unknown[];
   settings?: unknown;
@@ -47,11 +48,17 @@ export default function CrmShell() {
           return;
         }
 
-        const allLeads = Array.isArray(data.leads) ? [...data.leads] : [];
+        const leadMap = new Map<string, { id?: string }>();
+        if (Array.isArray(data.leads)) {
+          for (const l of data.leads) {
+            if (l?.id) leadMap.set(l.id, l);
+          }
+        }
+        const deleted = new Set(Array.isArray(data.deletedIds) ? data.deletedIds : []);
         let cursor = data.nextCursor || null;
 
         while (cursor && !cancelled) {
-          setLoadingMsg(`Loading CRM pipeline (${allLeads.length.toLocaleString()} leads loaded)...`);
+          setLoadingMsg(`Loading CRM pipeline (${leadMap.size.toLocaleString()} leads loaded)...`);
           const pageRes = await fetch(
             `/api/crm/leads?limit=2000&after=${encodeURIComponent(cursor)}`,
             { cache: 'no-store' }
@@ -61,20 +68,26 @@ export default function CrmShell() {
           }
           const pageData = (await pageRes.json()) as {
             ok?: boolean;
-            leads?: unknown[];
+            leads?: Array<{ id?: string }>;
             nextCursor?: string | null;
           };
           if (!pageData.ok) {
             throw new Error('Failed loading leads page');
           }
           if (Array.isArray(pageData.leads)) {
-            allLeads.push(...pageData.leads);
+            for (const l of pageData.leads) {
+              if (l?.id) leadMap.set(l.id, l);
+            }
           }
           cursor = pageData.nextCursor || null;
         }
 
+        for (const id of deleted) {
+          leadMap.delete(id);
+        }
+
         if (cancelled) return;
-        setBoot({ ...data, leads: allLeads, nextCursor: null });
+        setBoot({ ...data, leads: Array.from(leadMap.values()), nextCursor: null });
         setStatus('ready');
       } catch {
         if (!cancelled) setStatus('auth');

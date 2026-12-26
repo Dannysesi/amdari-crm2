@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { FieldPath } from 'firebase-admin/firestore';
+import { FieldPath, FieldValue } from 'firebase-admin/firestore';
 import { getAdminFirestore, isFirebaseConfigured } from '@/lib/firebase/admin';
 
 export type CrmRole =
@@ -196,6 +196,7 @@ export interface CrmLead {
   simCall?: number;
   simAtt?: number;
   simPaid?: number;
+  updatedAt?: string;
   sourcePayload?: Record<string, unknown>;
 }
 
@@ -431,15 +432,16 @@ export async function loadCrmSnapshot(): Promise<CrmSnapshot> {
 }
 
 export async function saveLead(lead: CrmLead): Promise<void> {
+  const withTs: CrmLead = { ...lead, updatedAt: new Date().toISOString() };
   if (!isFirebaseConfigured()) {
     const db = await readLocalDb();
-    const idx = db.leads.findIndex((x) => x.id === lead.id);
-    if (idx >= 0) db.leads[idx] = lead;
-    else db.leads.unshift(lead);
+    const idx = db.leads.findIndex((x) => x.id === withTs.id);
+    if (idx >= 0) db.leads[idx] = withTs;
+    else db.leads.unshift(withTs);
     await writeLocalDb(db);
     return;
   }
-  await getAdminFirestore().collection('crm_leads').doc(lead.id).set(stripUndefined(lead));
+  await getAdminFirestore().collection('crm_leads').doc(withTs.id).set(stripUndefined(withTs));
 }
 
 export async function deleteLead(leadId: string): Promise<void> {
@@ -449,15 +451,23 @@ export async function deleteLead(leadId: string): Promise<void> {
     await writeLocalDb(db);
     return;
   }
-  await getAdminFirestore().collection('crm_leads').doc(leadId).delete();
+  const db = getAdminFirestore();
+  await db.collection('crm_leads').doc(leadId).delete();
+  await db
+    .collection('crm_packs')
+    .doc('meta')
+    .set({ deletedIds: FieldValue.arrayUnion(leadId) }, { merge: true })
+    .catch(() => undefined);
 }
 
-export async function saveLeadsBatch(leads: CrmLead[]): Promise<void> {
+export async function saveLeadsBatch(leads: CrmLead[], stampUpdatedAt = true): Promise<void> {
   if (!leads.length) return;
+  const nowIso = new Date().toISOString();
+  const list = stampUpdatedAt ? leads.map((l) => ({ ...l, updatedAt: nowIso })) : leads;
   if (!isFirebaseConfigured()) {
     const db = await readLocalDb();
     const byId = new Map(db.leads.map((l, idx) => [l.id, idx]));
-    for (const lead of leads) {
+    for (const lead of list) {
       const i = byId.get(lead.id);
       if (i !== undefined) db.leads[i] = lead;
       else db.leads.unshift(lead);
@@ -466,9 +476,9 @@ export async function saveLeadsBatch(leads: CrmLead[]): Promise<void> {
     return;
   }
   const fsDb = getAdminFirestore();
-  for (let i = 0; i < leads.length; i += 400) {
+  for (let i = 0; i < list.length; i += 400) {
     const batch = fsDb.batch();
-    for (const l of leads.slice(i, i + 400)) {
+    for (const l of list.slice(i, i + 400)) {
       batch.set(fsDb.collection('crm_leads').doc(l.id), stripUndefined(l));
     }
     await batch.commit();
@@ -605,10 +615,48 @@ export async function countLeads(): Promise<number> {
   return agg.data().count;
 }
 
+export interface LeadPackMeta {
+  builtAt: string;
+  totalPacks: number;
+  totalLeads: number;
+  deletedIds?: string[];
+}
+
+const packMemoryCache = new Map<string, { builtAt: string; leads: CrmLead[] }>();
+
+export async function rebuildLeadPacks(leads: CrmLead[], builtAt?: string): Promise<LeadPackMeta> {
+  const ts = builtAt || new Date().toISOString();
+  const PACK_SIZE = 800;
+  const totalPacks = Math.ceil(leads.length / PACK_SIZE);
+  const meta: LeadPackMeta = {
+    builtAt: ts,
+    totalPacks,
+    totalLeads: leads.length,
+    deletedIds: [],
+  };
+
+  if (!isFirebaseConfigured()) {
+    return meta;
+  }
+
+  const db = getAdminFirestore();
+  for (let i = 0; i < totalPacks; i++) {
+    const slice = leads.slice(i * PACK_SIZE, (i + 1) * PACK_SIZE).map(compactLead);
+    const docId = `p${String(i).padStart(3, '0')}`;
+    await db.collection('crm_packs').doc(docId).set({
+      index: i,
+      count: slice.length,
+      json: JSON.stringify(slice),
+    });
+  }
+  await db.collection('crm_packs').doc('meta').set(meta);
+  return meta;
+}
+
 export async function loadLeadsPage(
   limit: number,
   afterId?: string
-): Promise<{ leads: CrmLead[]; nextCursor: string | null }> {
+): Promise<{ leads: CrmLead[]; nextCursor: string | null; deletedIds?: string[] }> {
   const safeLimit = Math.max(100, Math.min(4000, Math.floor(limit) || 2000));
   if (!isFirebaseConfigured()) {
     const db = await readLocalDb();
@@ -622,10 +670,66 @@ export async function loadLeadsPage(
     };
   }
 
-  let q = getAdminFirestore()
-    .collection('crm_leads')
-    .orderBy(FieldPath.documentId())
-    .limit(safeLimit);
+  const db = getAdminFirestore();
+
+  // Fast pack + delta path: ~25 Firestore reads instead of 17,500+ reads per CRM load
+  if (!afterId || afterId.startsWith('pack:') || afterId.startsWith('delta:')) {
+    if (afterId?.startsWith('delta:')) {
+      const builtAt = afterId.slice('delta:'.length);
+      const deltaSnap = await db.collection('crm_leads').where('updatedAt', '>', builtAt).get();
+      return {
+        leads: deltaSnap.docs.map((d) => d.data() as CrmLead),
+        nextCursor: null,
+      };
+    }
+
+    const metaSnap = await db.collection('crm_packs').doc('meta').get();
+    if (metaSnap.exists) {
+      const meta = metaSnap.data() as LeadPackMeta;
+      if (meta.totalPacks > 0) {
+        const startPack = afterId?.startsWith('pack:') ? Number(afterId.slice('pack:'.length)) || 0 : 0;
+        const packsPerPage = 3; // 3 * 800 = 2,400 leads (~1.9 MB wire JSON)
+        const endPack = Math.min(meta.totalPacks, startPack + packsPerPage);
+        const leads: CrmLead[] = [];
+        const toFetch: number[] = [];
+
+        for (let idx = startPack; idx < endPack; idx++) {
+          const docId = `p${String(idx).padStart(3, '0')}`;
+          const cached = packMemoryCache.get(docId);
+          if (cached && cached.builtAt === meta.builtAt) {
+            leads.push(...cached.leads);
+          } else {
+            toFetch.push(idx);
+          }
+        }
+
+        if (toFetch.length > 0) {
+          const packDocs = await Promise.all(
+            toFetch.map((idx) =>
+              db.collection('crm_packs').doc(`p${String(idx).padStart(3, '0')}`).get()
+            )
+          );
+          for (const doc of packDocs) {
+            const jsonStr = doc.exists ? (doc.data()?.json as string | undefined) : undefined;
+            if (jsonStr) {
+              const parsed = JSON.parse(jsonStr) as CrmLead[];
+              packMemoryCache.set(doc.id, { builtAt: meta.builtAt, leads: parsed });
+              leads.push(...parsed);
+            }
+          }
+        }
+        const nextCursor =
+          endPack < meta.totalPacks ? `pack:${endPack}` : `delta:${meta.builtAt}`;
+        return {
+          leads,
+          nextCursor,
+          deletedIds: !afterId ? meta.deletedIds || [] : undefined,
+        };
+      }
+    }
+  }
+
+  let q = db.collection('crm_leads').orderBy(FieldPath.documentId()).limit(safeLimit);
   if (afterId) {
     q = q.startAfter(afterId);
   }
