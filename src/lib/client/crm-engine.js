@@ -363,7 +363,7 @@ document.addEventListener('keydown',e=>{if(!DD)return;const x=[...DD.m.children]
 document.addEventListener('scroll',e=>{if(DD&&!DD.m.contains(e.target)&&Math.abs(DD.b.getBoundingClientRect().top-DD.y)>4)ddClose()},{capture:true,signal:sig});
 // ---------- the separate call system dashboard. Only the BI and AI team can open it
 let BI=false,BT='ov',BF='';
-const canBI=()=>!!ME.bi;
+const canBI=()=>ME.role==='admin'||!!ME.bi;
 function openBI(){if(!canBI())return;closeD();BI=true;$('app').hidden=true;$('bi').hidden=false;biCtrl.start();scrollTo(0,0)}
 function closeBI(){biCtrl.stop();BI=false;$('app').hidden=false;$('bi').hidden=true;$('bi').innerHTML='';render()}
 const allCalls=()=>L.flatMap(l=>[l.ai,l.onb].filter(a=>a&&a.st==='Done').map(a=>({l,a}))).sort((x,y)=>y.a.t-x.a.t);
@@ -1196,6 +1196,7 @@ const biCtrl = createBiController({
   getRole: () => ME.role,
   getCanClose: () => { whoBtn('who2'); ddAll(); },
   closeBI,
+  openLead: openL,
   toast,
   modal,
   mclose,

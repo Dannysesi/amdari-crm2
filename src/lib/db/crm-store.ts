@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { FieldPath, FieldValue } from 'firebase-admin/firestore';
@@ -68,6 +69,8 @@ export interface CrmAiDispatch {
 }
 
 export interface CrmSale {
+  id?: string;
+  pd?: string;
   product: string;
   prog: string;
   plan: string;
@@ -83,6 +86,9 @@ export interface CrmSale {
   status: string;
   loc?: string;
   camp?: string;
+  fin?: string;
+  inst?: string;
+  paymentIds?: string[];
   crm?: number;
   arr: number[];
 }
@@ -200,6 +206,8 @@ export interface CrmLead {
   sourcePayload?: Record<string, unknown>;
 }
 
+export type WebhookResult = 'created' | 'updated' | 'duplicate' | 'failed';
+
 export interface CrmWebhookLog {
   id: string;
   d: string;
@@ -208,6 +216,8 @@ export interface CrmWebhookLog {
   leadId: string;
   leadName: string;
   source?: string;
+  result?: WebhookResult;
+  error?: string;
   res: string;
   bad?: boolean;
 }
@@ -308,7 +318,9 @@ const DEFAULT_SETTINGS: CrmSettings = {
   seqn: 0,
 };
 
-const LOCAL_DB_PATH = path.join(process.cwd(), '.data', 'crm-db.json');
+function getLocalDbPath(): string {
+  return process.env.CRM_LOCAL_DB_PATH || path.join(process.cwd(), '.data', 'crm-db.json');
+}
 
 interface LocalDbShape {
   users: CrmUser[];
@@ -318,9 +330,20 @@ interface LocalDbShape {
   settings: CrmSettings;
 }
 
-async function readLocalDb(): Promise<LocalDbShape> {
+let localQueue: Promise<void> = Promise.resolve();
+
+function withLocalLock<T>(fn: () => Promise<T>): Promise<T> {
+  const next = localQueue.then(fn, fn);
+  localQueue = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
+}
+
+async function readLocalDbUnlocked(): Promise<LocalDbShape> {
   try {
-    const raw = await fs.readFile(LOCAL_DB_PATH, 'utf8');
+    const raw = await fs.readFile(getLocalDbPath(), 'utf8');
     const parsed = JSON.parse(raw) as Partial<LocalDbShape>;
     return {
       users: parsed.users && parsed.users.length ? parsed.users : structuredClone(DEFAULT_USERS),
@@ -348,14 +371,25 @@ async function readLocalDb(): Promise<LocalDbShape> {
       campaigns: structuredClone(DEFAULT_CAMPAIGNS),
       settings: structuredClone(DEFAULT_SETTINGS),
     };
-    await writeLocalDb(init);
+    await writeLocalDbUnlocked(init);
     return init;
   }
 }
 
+async function writeLocalDbUnlocked(db: LocalDbShape): Promise<void> {
+  const dbPath = getLocalDbPath();
+  await fs.mkdir(path.dirname(dbPath), { recursive: true });
+  const tmpPath = `${dbPath}.${crypto.randomUUID().slice(0, 8)}.tmp`;
+  await fs.writeFile(tmpPath, JSON.stringify(db, null, 2), 'utf8');
+  await fs.rename(tmpPath, dbPath);
+}
+
+async function readLocalDb(): Promise<LocalDbShape> {
+  return withLocalLock(() => readLocalDbUnlocked());
+}
+
 async function writeLocalDb(db: LocalDbShape): Promise<void> {
-  await fs.mkdir(path.dirname(LOCAL_DB_PATH), { recursive: true });
-  await fs.writeFile(LOCAL_DB_PATH, JSON.stringify(db, null, 2), 'utf8');
+  return withLocalLock(() => writeLocalDbUnlocked(db));
 }
 
 function stripUndefined<T>(value: T): T {
@@ -431,14 +465,22 @@ export async function loadCrmSnapshot(): Promise<CrmSnapshot> {
   };
 }
 
+async function mutateLocalDb(fn: (db: LocalDbShape) => void): Promise<void> {
+  await withLocalLock(async () => {
+    const db = await readLocalDbUnlocked();
+    fn(db);
+    await writeLocalDbUnlocked(db);
+  });
+}
+
 export async function saveLead(lead: CrmLead): Promise<void> {
   const withTs: CrmLead = { ...lead, updatedAt: new Date().toISOString() };
   if (!isFirebaseConfigured()) {
-    const db = await readLocalDb();
-    const idx = db.leads.findIndex((x) => x.id === withTs.id);
-    if (idx >= 0) db.leads[idx] = withTs;
-    else db.leads.unshift(withTs);
-    await writeLocalDb(db);
+    await mutateLocalDb((db) => {
+      const idx = db.leads.findIndex((x) => x.id === withTs.id);
+      if (idx >= 0) db.leads[idx] = withTs;
+      else db.leads.unshift(withTs);
+    });
     return;
   }
   await getAdminFirestore().collection('crm_leads').doc(withTs.id).set(stripUndefined(withTs));
@@ -446,9 +488,9 @@ export async function saveLead(lead: CrmLead): Promise<void> {
 
 export async function deleteLead(leadId: string): Promise<void> {
   if (!isFirebaseConfigured()) {
-    const db = await readLocalDb();
-    db.leads = db.leads.filter((x) => x.id !== leadId);
-    await writeLocalDb(db);
+    await mutateLocalDb((db) => {
+      db.leads = db.leads.filter((x) => x.id !== leadId);
+    });
     return;
   }
   const db = getAdminFirestore();
@@ -465,14 +507,14 @@ export async function saveLeadsBatch(leads: CrmLead[], stampUpdatedAt = true): P
   const nowIso = new Date().toISOString();
   const list = stampUpdatedAt ? leads.map((l) => ({ ...l, updatedAt: nowIso })) : leads;
   if (!isFirebaseConfigured()) {
-    const db = await readLocalDb();
-    const byId = new Map(db.leads.map((l, idx) => [l.id, idx]));
-    for (const lead of list) {
-      const i = byId.get(lead.id);
-      if (i !== undefined) db.leads[i] = lead;
-      else db.leads.unshift(lead);
-    }
-    await writeLocalDb(db);
+    await mutateLocalDb((db) => {
+      const byId = new Map(db.leads.map((l, idx) => [l.id, idx]));
+      for (const lead of list) {
+        const i = byId.get(lead.id);
+        if (i !== undefined) db.leads[i] = lead;
+        else db.leads.unshift(lead);
+      }
+    });
     return;
   }
   const fsDb = getAdminFirestore();
@@ -487,11 +529,11 @@ export async function saveLeadsBatch(leads: CrmLead[], stampUpdatedAt = true): P
 
 export async function saveUser(user: CrmUser): Promise<void> {
   if (!isFirebaseConfigured()) {
-    const db = await readLocalDb();
-    const idx = db.users.findIndex((x) => x.id === user.id);
-    if (idx >= 0) db.users[idx] = user;
-    else db.users.push(user);
-    await writeLocalDb(db);
+    await mutateLocalDb((db) => {
+      const idx = db.users.findIndex((x) => x.id === user.id);
+      if (idx >= 0) db.users[idx] = user;
+      else db.users.push(user);
+    });
     return;
   }
   await getAdminFirestore().collection('crm_users').doc(user.id).set(stripUndefined(user));
@@ -499,9 +541,9 @@ export async function saveUser(user: CrmUser): Promise<void> {
 
 export async function deleteUser(userId: string): Promise<void> {
   if (!isFirebaseConfigured()) {
-    const db = await readLocalDb();
-    db.users = db.users.filter((x) => x.id !== userId);
-    await writeLocalDb(db);
+    await mutateLocalDb((db) => {
+      db.users = db.users.filter((x) => x.id !== userId);
+    });
     return;
   }
   await getAdminFirestore().collection('crm_users').doc(userId).delete();
@@ -509,11 +551,11 @@ export async function deleteUser(userId: string): Promise<void> {
 
 export async function saveCampaign(camp: CrmCampaign): Promise<void> {
   if (!isFirebaseConfigured()) {
-    const db = await readLocalDb();
-    const idx = db.campaigns.findIndex((x) => x.id === camp.id);
-    if (idx >= 0) db.campaigns[idx] = camp;
-    else db.campaigns.push(camp);
-    await writeLocalDb(db);
+    await mutateLocalDb((db) => {
+      const idx = db.campaigns.findIndex((x) => x.id === camp.id);
+      if (idx >= 0) db.campaigns[idx] = camp;
+      else db.campaigns.push(camp);
+    });
     return;
   }
   await getAdminFirestore().collection('crm_campaigns').doc(camp.id).set(stripUndefined(camp));
@@ -521,9 +563,9 @@ export async function saveCampaign(camp: CrmCampaign): Promise<void> {
 
 export async function saveSettings(settings: CrmSettings): Promise<void> {
   if (!isFirebaseConfigured()) {
-    const db = await readLocalDb();
-    db.settings = settings;
-    await writeLocalDb(db);
+    await mutateLocalDb((db) => {
+      db.settings = settings;
+    });
     return;
   }
   await getAdminFirestore().collection('crm_settings').doc('main').set(stripUndefined(settings));
@@ -531,10 +573,10 @@ export async function saveSettings(settings: CrmSettings): Promise<void> {
 
 export async function appendWebhookLog(log: CrmWebhookLog): Promise<void> {
   if (!isFirebaseConfigured()) {
-    const db = await readLocalDb();
-    db.webhooks.unshift(log);
-    if (db.webhooks.length > 250) db.webhooks.length = 250;
-    await writeLocalDb(db);
+    await mutateLocalDb((db) => {
+      db.webhooks.unshift(log);
+      if (db.webhooks.length > 250) db.webhooks.length = 250;
+    });
     return;
   }
   await getAdminFirestore().collection('crm_webhooks').doc(log.id).set(stripUndefined(log));
@@ -571,7 +613,7 @@ export async function loadCrmMeta(): Promise<CrmMetaSnapshot> {
   const db = getAdminFirestore();
   const [usersSnap, webhooksSnap, campSnap, settingsSnap] = await Promise.all([
     db.collection('crm_users').get(),
-    db.collection('crm_webhooks').orderBy('d', 'desc').limit(150).get(),
+    db.collection('crm_webhooks').orderBy('d', 'desc').limit(250).get(),
     db.collection('crm_campaigns').get(),
     db.collection('crm_settings').doc('main').get(),
   ]);
@@ -613,6 +655,95 @@ export async function countLeads(): Promise<number> {
   }
   const agg = await getAdminFirestore().collection('crm_leads').count().get();
   return agg.data().count;
+}
+
+export function buildPhoneLookupCandidates(rawPhone: string): string[] {
+  const digits = String(rawPhone || '').replace(/[^\d]/g, '');
+  if (digits.length < 7) return [];
+  const out = new Set<string>([digits]);
+  if (digits.length > 10) out.add(digits.slice(-10));
+  if (digits.startsWith('0') && digits.length === 11) {
+    out.add(`44${digits.slice(1)}`);
+    out.add(digits.slice(1));
+  }
+  return Array.from(out).slice(0, 10);
+}
+
+export async function findLeadByLookup(opts: {
+  leadId?: string;
+  email?: string;
+  phone?: string;
+  fallbackLeads?: CrmLead[];
+}): Promise<CrmLead | null> {
+  const leadId = String(opts.leadId || '').trim();
+  const em = String(opts.email || '').trim().toLowerCase();
+  const ph = String(opts.phone || '').replace(/[^\d]/g, '');
+
+  const matchInList = (leads: CrmLead[]): CrmLead | null => {
+    if (leadId) {
+      const byId = leads.find((l) => l.id === leadId);
+      if (byId) return byId;
+    }
+    if (em && !em.includes('***')) {
+      const byEmail = leads.find((l) => String(l.email || '').trim().toLowerCase() === em);
+      if (byEmail) return byEmail;
+    }
+    if (ph.length >= 7) {
+      const byPhone = leads.find((l) => {
+        const lp = l.phoneNorm || String(l.phone || '').replace(/[^\d]/g, '');
+        return (
+          lp.length >= 7 &&
+          (lp === ph || lp.endsWith(ph.slice(-9)) || ph.endsWith(lp.slice(-9)))
+        );
+      });
+      if (byPhone) return byPhone;
+    }
+    return null;
+  };
+
+  if (opts.fallbackLeads) {
+    return matchInList(opts.fallbackLeads);
+  }
+
+  if (!isFirebaseConfigured()) {
+    const db = await readLocalDb();
+    return matchInList(db.leads);
+  }
+
+  const col = getAdminFirestore().collection('crm_leads');
+
+  if (leadId) {
+    const byIdSnap = await col.doc(leadId).get();
+    if (byIdSnap.exists) return byIdSnap.data() as CrmLead;
+  }
+
+  if (em && !em.includes('***')) {
+    const byEmailSnap = await col.where('email', '==', em).limit(1).get();
+    if (!byEmailSnap.empty) return byEmailSnap.docs[0].data() as CrmLead;
+  }
+
+  const candidates = buildPhoneLookupCandidates(opts.phone || '');
+  if (candidates.length > 0) {
+    const byPhoneSnap = await col.where('phoneNorm', 'in', candidates).limit(1).get();
+    if (!byPhoneSnap.empty) return byPhoneSnap.docs[0].data() as CrmLead;
+  }
+
+  return null;
+}
+
+export async function loadClarityLeadsForDay(isoDateTime: string): Promise<CrmLead[]> {
+  const day = String(isoDateTime || '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return [];
+  if (!isFirebaseConfigured()) {
+    const db = await readLocalDb();
+    return db.leads.filter((l) => l.clarityD && l.clarityD.slice(0, 10) === day);
+  }
+  const snap = await getAdminFirestore()
+    .collection('crm_leads')
+    .where('clarityD', '>=', `${day}T00:00:00`)
+    .where('clarityD', '<=', `${day}T23:59:59.999Z`)
+    .get();
+  return snap.docs.map((d) => d.data() as CrmLead);
 }
 
 export interface LeadPackMeta {

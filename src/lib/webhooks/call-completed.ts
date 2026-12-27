@@ -1,46 +1,11 @@
 import crypto from 'node:crypto';
 import {
   appendWebhookLog,
-  loadCrmSnapshot,
+  findLeadByLookup,
   saveLead,
   type CrmAiCall,
-  type CrmLead,
   type CrmSnapshot,
 } from '@/lib/db/crm-store';
-
-function normPhone(raw: unknown): string {
-  return String(raw || '').replace(/[^\d]/g, '');
-}
-
-function normEmail(raw: unknown): string {
-  return String(raw || '').trim().toLowerCase();
-}
-
-function findLead(
-  leads: CrmLead[],
-  leadId: string,
-  email: string,
-  phone: string
-): CrmLead | null {
-  if (leadId) {
-    const byId = leads.find((l) => l.id === leadId);
-    if (byId) return byId;
-  }
-  const em = normEmail(email);
-  if (em) {
-    const byEmail = leads.find((l) => normEmail(l.email) === em);
-    if (byEmail) return byEmail;
-  }
-  const ph = normPhone(phone);
-  if (ph.length >= 7) {
-    const byPhone = leads.find((l) => {
-      const lp = l.phoneNorm || normPhone(l.phone);
-      return lp.length >= 7 && (lp === ph || lp.endsWith(ph.slice(-9)) || ph.endsWith(lp.slice(-9)));
-    });
-    if (byPhone) return byPhone;
-  }
-  return null;
-}
 
 export async function applyCallCompleted(
   rawPayload: Record<string, unknown>,
@@ -50,7 +15,6 @@ export async function applyCallCompleted(
   action: 'updated' | 'duplicate_ignored' | 'older_ignored' | 'lead_not_found';
   leadId?: string;
 }> {
-  const state = snap || (await loadCrmSnapshot());
   const eventId = String(rawPayload.event_id || '').trim();
   const leadId = String(rawPayload.leadId || rawPayload.lead_id || '').trim();
   const email = String(rawPayload.email || '').trim();
@@ -58,7 +22,12 @@ export async function applyCallCompleted(
   const nowIso = new Date().toISOString();
   const hookId = 'WH-' + crypto.randomUUID().replace(/-/g, '').slice(0, 12);
 
-  const lead = findLead(state.leads, leadId, email, phone);
+  const lead = await findLeadByLookup({
+    leadId,
+    email,
+    phone,
+    fallbackLeads: snap?.leads,
+  });
   if (!lead) {
     await appendWebhookLog({
       id: hookId,
@@ -66,7 +35,10 @@ export async function applyCallCompleted(
       way: 'Calls → CRM',
       name: 'call.completed',
       leadId,
-      leadName: leadId || 'Unknown lead',
+      leadName: leadId || email || phone || 'Unknown lead',
+      source: 'AI Calls',
+      result: 'failed',
+      error: 'Lead not found',
       res: 'Lead not found',
       bad: true,
     });
@@ -100,6 +72,8 @@ export async function applyCallCompleted(
       name: 'call.completed',
       leadId: lead.id,
       leadName: `${lead.first} ${lead.last}`.trim(),
+      source: 'AI Calls',
+      result: 'duplicate',
       res: 'Ignored (older call timestamp)',
     });
     return { ok: true, action: 'older_ignored', leadId: lead.id };
@@ -170,6 +144,7 @@ export async function applyCallCompleted(
     leadId: lead.id,
     leadName: `${lead.first} ${lead.last}`.trim(),
     source: callType,
+    result: 'updated',
     res: out,
     bad: /Wrong|Needs help/i.test(out),
   });

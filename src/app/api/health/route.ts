@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { isDispatchEnabled } from '@/lib/ai-calls/client';
 import { isFirebaseConfigured } from '@/lib/firebase/admin';
 import { countLeads, loadCrmMeta } from '@/lib/db/crm-store';
 
@@ -12,6 +13,7 @@ export async function GET() {
       firebaseConfigured: isFirebaseConfigured(),
       ssoConfigured: Boolean(process.env.AMDARI_COMMS_URL),
       zapierConfigured: Boolean(process.env.ZAPIER_WEBHOOK_SECRET),
+      aiDispatchEnabled: isDispatchEnabled(),
       counts: {
         users: meta.users.length,
         leads: leadsCount,

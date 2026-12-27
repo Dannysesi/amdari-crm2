@@ -6,10 +6,13 @@ import {
 } from '@/lib/ai-calls/client';
 import {
   appendWebhookLog,
-  loadCrmSnapshot,
+  findLeadByLookup,
+  loadCrmMeta,
+  loadClarityLeadsForDay,
   saveLead,
   saveSettings,
   type CrmLead,
+  type CrmMetaSnapshot,
   type CrmSnapshot,
   type CrmUser,
 } from '@/lib/db/crm-store';
@@ -127,50 +130,69 @@ function normalizeSource(raw: string): string {
   return raw || 'Clarity FB';
 }
 
+function normalizeEventName(raw: string): string {
+  const s = raw.trim().toLowerCase();
+  if (
+    s === 'booking.canceled' ||
+    s === 'booking.cancelled' ||
+    s === 'calendly.canceled' ||
+    s === 'calendly.cancelled' ||
+    s === 'invitee.canceled' ||
+    s === 'invitee.cancelled'
+  ) {
+    return 'booking.canceled';
+  }
+  if (s === 'payment.failed' || s === 'invoice.payment_failed' || s === 'charge.failed') {
+    return 'payment.failed';
+  }
+  if (s === 'payment.refunded' || s === 'charge.refunded' || s === 'refund.created') {
+    return 'payment.refunded';
+  }
+  return s;
+}
+
 function detectEventType(payload: Record<string, unknown>): string {
-  const explicit = pickStr(payload, ['event', 'event_type', 'eventType', 'type']).toLowerCase();
+  const explicit = normalizeEventName(
+    pickStr(payload, ['event', 'event_type', 'eventType', 'type'])
+  );
   if (explicit) return explicit;
+  if (payload.refundAmount !== undefined || payload.amountRefunded !== undefined) {
+    return 'payment.refunded';
+  }
+  const pst = String(payload.paymentStatus || payload.status || '');
+  if (/refund/i.test(pst)) return 'payment.refunded';
+  if (/fail|declin/i.test(pst)) return 'payment.failed';
   if (payload.amountPaid !== undefined || payload.paymentStatus || payload.product || payload.paidAt) {
-    return /abandon/i.test(String(payload.paymentStatus || payload.status || ''))
-      ? 'checkout.abandoned'
-      : 'payment.confirmed';
+    return /abandon/i.test(pst) ? 'checkout.abandoned' : 'payment.confirmed';
   }
   if (payload.callOutcome || payload.aiOutcome || payload.transcript) return 'call.completed';
   if (payload.clarityDate || payload.calendlyTime || payload.scheduledAt) return 'booking.created';
   return 'form.submitted';
 }
 
-function findMatchingLead(leads: CrmLead[], email: string, phone: string, explicitId: string): CrmLead | null {
-  if (explicitId) {
-    const byId = leads.find((l) => l.id === explicitId);
-    if (byId) return byId;
-  }
-  const em = normEmail(email);
-  if (em && !em.includes('***')) {
-    const byEmail = leads.find((l) => normEmail(l.email) === em);
-    if (byEmail) return byEmail;
-  }
-  const ph = normPhone(phone);
-  if (ph.length >= 7) {
-    const byPhone = leads.find((l) => {
-      const lp = l.phoneNorm || normPhone(l.phone);
-      return lp.length >= 7 && (lp === ph || lp.endsWith(ph.slice(-9)) || ph.endsWith(lp.slice(-9)));
-    });
-    if (byPhone) return byPhone;
-  }
-  return null;
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+function parseInstCount(instLabel: string | undefined): number {
+  const m = String(instLabel || '').match(/(\d+)/);
+  return m ? Number(m[1]) || 0 : 0;
 }
 
 export async function processZapierWebhook(
   rawPayload: Record<string, unknown>,
-  snap?: CrmSnapshot
+  snapOrOpts?: CrmSnapshot | { meta: CrmMetaSnapshot; skipLookup?: boolean }
 ): Promise<{
   ok: boolean;
   event: string;
   action: string;
   lead: CrmLead;
 }> {
-  const state = snap || (await loadCrmSnapshot());
+  const fullSnap = snapOrOpts && 'leads' in snapOrOpts ? snapOrOpts : undefined;
+  const providedMeta = snapOrOpts && 'meta' in snapOrOpts ? snapOrOpts.meta : undefined;
+  const skipLookup = Boolean(snapOrOpts && 'skipLookup' in snapOrOpts && snapOrOpts.skipLookup);
+
+  const meta: CrmMetaSnapshot = fullSnap || providedMeta || (await loadCrmMeta());
   const event = detectEventType(rawPayload);
   const now = new Date();
   const nowIso = now.toISOString();
@@ -182,32 +204,84 @@ export async function processZapierWebhook(
   const region = inferRegion(rawPayload, phone);
   const src = normalizeSource(pickStr(rawPayload, ['source', 'src', 'formName', 'form_name', 'Source'], 'Clarity FB'));
 
-  let lead = findMatchingLead(state.leads, email, phone, explicitId);
+  let lead: CrmLead | null = skipLookup
+    ? null
+    : await findLeadByLookup({
+        leadId: explicitId,
+        email,
+        phone,
+        fallbackLeads: fullSnap?.leads,
+      });
   const hookId = 'WH-' + crypto.randomUUID().replace(/-/g, '').slice(0, 12);
 
   if (event === 'call.completed') {
     throw new Error('call.completed is no longer accepted on /api/webhooks/zapier. Use /api/webhooks/ai-calls.');
   }
 
+  if (event === 'booking.canceled') {
+    if (!lead) {
+      const createdRes = await processZapierWebhook(
+        { ...rawPayload, event: 'form.submitted', src: 'Clarity Calendly' },
+        fullSnap || { meta, skipLookup: true }
+      );
+      lead = createdRes.lead;
+    }
+    const cancelReason = pickStr(rawPayload, ['reason', 'cancelReason', 'cancel_reason']);
+    if (!lead.paidD && lead.attendance !== 'Attended') {
+      lead.clarityD = null;
+      lead.conf = '';
+      lead.calendly = 'not';
+      lead.attendance = '';
+      lead.rebooked = null;
+      lead.resch = (lead.resch || 0) + 1;
+    }
+    lead.lastD = nowIso;
+    lead.events.push({
+      d: nowIso,
+      who: 'Calendly (Zapier)',
+      txt: `Clarity booking canceled${cancelReason ? ': ' + cancelReason : ''}`,
+      cls: 'x',
+    });
+
+    await saveLead(lead);
+    await appendWebhookLog({
+      id: hookId,
+      d: nowIso,
+      way: 'Zapier → CRM',
+      name: 'booking.canceled',
+      leadId: lead.id,
+      leadName: `${lead.first} ${lead.last}`.trim(),
+      source: 'Calendly',
+      result: 'updated',
+      res: cancelReason || 'Booking canceled',
+      bad: true,
+    });
+    return { ok: true, event, action: 'booking_canceled', lead };
+  }
+
   if (event === 'booking.created' || event === 'calendly.booked' || event === 'booking.rescheduled') {
     if (!lead) {
-      const createdRes = await processZapierWebhook({ ...rawPayload, event: 'form.submitted', src: 'Clarity Calendly' }, state);
+      const createdRes = await processZapierWebhook(
+        { ...rawPayload, event: 'form.submitted', src: 'Clarity Calendly' },
+        fullSnap || { meta, skipLookup: true }
+      );
       lead = createdRes.lead;
     }
     const rawWhen = pickStr(rawPayload, ['clarityDate', 'calendlyTime', 'scheduledAt', 'start_time'], new Date(now.getTime() + 864e5).toISOString());
     const bookedIso = Number.isNaN(Date.parse(rawWhen)) ? new Date(now.getTime() + 864e5).toISOString() : new Date(rawWhen).toISOString();
     const ccName = pickStr(rawPayload, ['cc', 'consultant']);
     let ccUser = ccName
-      ? state.users.find((u) => u.role === 'cc' && u.name.toLowerCase() === ccName.toLowerCase()) || null
+      ? meta.users.find((u) => u.role === 'cc' && u.name.toLowerCase() === ccName.toLowerCase()) || null
       : null;
     if (!ccUser && !lead.cc) {
-      ccUser = pickCC(state.users, state.leads, lead.region, bookedIso);
+      const dayLeads = fullSnap ? fullSnap.leads : await loadClarityLeadsForDay(bookedIso);
+      ccUser = pickCC(meta.users, dayLeads, lead.region, bookedIso);
     }
     if (ccUser) {
       lead.cc = ccUser.name;
       if (ccUser.ea) lead.ea = ccUser.ea;
     }
-    if (!lead.caller) lead.caller = callerOf(state.users, lead.region);
+    if (!lead.caller) lead.caller = callerOf(meta.users, lead.region);
     lead.clarityD = bookedIso;
     if (!lead.firstC) lead.firstC = bookedIso;
     lead.calendly = 'on';
@@ -231,14 +305,124 @@ export async function processZapierWebhook(
       leadId: lead.id,
       leadName: `${lead.first} ${lead.last}`.trim(),
       source: 'Calendly',
+      result: 'updated',
       res: `Booked with ${lead.cc || 'consultant'}`,
     });
     return { ok: true, event, action: 'booking_updated', lead };
   }
 
+  if (event === 'payment.failed') {
+    if (!lead) {
+      const createdRes = await processZapierWebhook(
+        { ...rawPayload, event: 'form.submitted' },
+        fullSnap || { meta, skipLookup: true }
+      );
+      lead = createdRes.lead;
+    }
+    const failReason = pickStr(rawPayload, ['reason', 'failureMessage', 'failure_message', 'error']);
+    const failAmt = Number(rawPayload.amount ?? rawPayload.amountDue ?? rawPayload.amountPaid ?? 0) || 0;
+    const cur = pickStr(rawPayload, ['currency', 'cur']) === '$' || lead.region === 'NA' ? '$' : '£';
+
+    if (lead.sale) {
+      lead.sale.fin = 'Defaulted';
+      lead.sale.status = 'Overdue';
+    }
+    if (lead.paidD && (lead.sale?.out || lead.money?.out || 0) > 0.01) {
+      // Surface immediately as overdue in Finance -> Outstanding balances
+      lead.balance = nowIso;
+    } else if (!lead.paidD) {
+      lead.cart = { d: nowIso };
+    }
+
+    lead.lastD = nowIso;
+    lead.events.push({
+      d: nowIso,
+      who: 'Stripe / Zapier',
+      txt: `Payment failed${failAmt > 0 ? ` (${cur}${failAmt})` : ''}${failReason ? ': ' + failReason : ''}`,
+      cls: 'x',
+    });
+
+    await saveLead(lead);
+    await appendWebhookLog({
+      id: hookId,
+      d: nowIso,
+      way: 'Zapier → CRM',
+      name: 'payment.failed',
+      leadId: lead.id,
+      leadName: `${lead.first} ${lead.last}`.trim(),
+      source: 'Stripe',
+      result: 'failed',
+      error: failReason || (failAmt > 0 ? `Failed ${cur}${failAmt}` : 'Payment failed'),
+      res: failReason || (failAmt > 0 ? `Failed ${cur}${failAmt}` : 'Payment failed'),
+      bad: true,
+    });
+    return { ok: true, event, action: 'payment_failed', lead };
+  }
+
+  if (event === 'payment.refunded') {
+    if (!lead) {
+      const createdRes = await processZapierWebhook(
+        { ...rawPayload, event: 'form.submitted' },
+        fullSnap || { meta, skipLookup: true }
+      );
+      lead = createdRes.lead;
+    }
+    const cur = (lead.money?.cur || (pickStr(rawPayload, ['currency', 'cur']) === '$' || lead.region === 'NA' ? '$' : '£')) as '£' | '$';
+    const refundAmt = Number(rawPayload.refundAmount ?? rawPayload.amountRefunded ?? rawPayload.amount ?? 0) || 0;
+    const prevAmt = lead.sale?.amt ?? lead.money?.amt ?? 0;
+    const netPaid =
+      rawPayload.fullRefund === true
+        ? 0
+        : refundAmt > 0
+          ? Math.max(0, round2(prevAmt - refundAmt))
+          : 0;
+    const refundReason = pickStr(rawPayload, ['reason', 'refundReason', 'refund_reason']);
+
+    if (lead.sale) {
+      lead.sale.amt = netPaid;
+      lead.sale.out = 0;
+      lead.sale.fin = 'Refunded';
+      lead.sale.status = 'Refunded';
+    }
+    if (lead.money) {
+      lead.money.amt = netPaid;
+      lead.money.out = 0;
+    }
+    if (netPaid <= 0.01 || rawPayload.fullRefund !== false) {
+      lead.paidD = null;
+      lead.pay = '';
+      lead.balance = null;
+    }
+    lead.lastD = nowIso;
+    lead.events.push({
+      d: nowIso,
+      who: 'Stripe / Zapier',
+      txt: `Payment refunded${refundAmt > 0 ? ` (${cur}${refundAmt})` : ''}${refundReason ? ': ' + refundReason : ''}`,
+      cls: 'x',
+    });
+
+    await saveLead(lead);
+    await appendWebhookLog({
+      id: hookId,
+      d: nowIso,
+      way: 'Zapier → CRM',
+      name: 'payment.refunded',
+      leadId: lead.id,
+      leadName: `${lead.first} ${lead.last}`.trim(),
+      source: 'Stripe',
+      result: 'updated',
+      res: refundAmt > 0 ? `Refunded ${cur}${refundAmt}` : 'Refunded',
+      bad: true,
+    });
+    return { ok: true, event, action: 'payment_refunded', lead };
+  }
+
   if (event === 'payment.confirmed' || event === 'checkout.abandoned') {
     if (!lead) {
-      const createdRes = await processZapierWebhook({ ...rawPayload, event: 'form.submitted' }, state);
+      const createdRes = await processZapierWebhook(
+        { ...rawPayload, event: 'form.submitted' },
+        fullSnap || { meta, skipLookup: true }
+      );
       lead = createdRes.lead;
     }
     const product = pickStr(rawPayload, ['product'], 'Career Accelerator');
@@ -247,7 +431,7 @@ export async function processZapierWebhook(
     const tot = Number(rawPayload.totalAmount ?? rawPayload.tot ?? rawPayload.amount ?? 600) || 600;
     const isAbandoned = event === 'checkout.abandoned';
     const amt = isAbandoned ? 0 : Number(rawPayload.amountPaid ?? rawPayload.amt ?? rawPayload.amount ?? tot) || tot;
-    const out = Math.max(0, tot - amt);
+    const out = Math.max(0, round2(tot - amt));
     const instCount = Number(rawPayload.instalments ?? rawPayload.n ?? (out > 0.01 ? 4 : 1)) || 1;
     const planLabel = instCount > 1 ? `${instCount} instalments` : 'One-time payment';
     const cohort = pickStr(rawPayload, ['cohort'], 'Next Cohort (' + (lead.region === 'NA' ? 'NA' : 'UK') + ')');
@@ -270,10 +454,127 @@ export async function processZapierWebhook(
         leadId: lead.id,
         leadName: `${lead.first} ${lead.last}`.trim(),
         source: 'Checkout',
+        result: 'updated',
         res: `${product} (${cur}${tot})`,
         bad: true,
       });
       return { ok: true, event, action: 'checkout_abandoned', lead };
+    }
+
+    const payId = pickStr(
+      rawPayload,
+      ['paymentId', 'payment_id', 'stripePaymentId', 'invoiceId', 'invoice_id'],
+      `pay-${lead.id}-${Date.now()}`
+    );
+    const prevPayIds = Array.isArray(lead.sale?.paymentIds) ? lead.sale.paymentIds : [];
+
+    // Exact retry of an already processed Stripe payment ID: idempotent no-op.
+    if (prevPayIds.includes(payId)) {
+      await appendWebhookLog({
+        id: hookId,
+        d: nowIso,
+        way: 'Zapier → CRM',
+        name: 'payment.confirmed',
+        leadId: lead.id,
+        leadName: `${lead.first} ${lead.last}`.trim(),
+        source: 'Payment',
+        result: 'duplicate',
+        res: `Duplicate paymentId ${payId} ignored`,
+      });
+      return { ok: true, event, action: 'duplicate_payment_ignored', lead };
+    }
+
+    const wasAlreadyEnrolled =
+      Boolean(lead.paidD || lead.pay === 'Paid' || lead.sale) &&
+      lead.sale?.fin !== 'Refunded' &&
+      lead.sale?.fin !== 'Cancelled';
+    const isUpgrade =
+      wasAlreadyEnrolled &&
+      lead.sale?.product === 'Experience Pass' &&
+      product !== 'Experience Pass' &&
+      tot > (lead.sale?.tot || 0);
+
+    // 2nd / 3rd+ instalment with a new Stripe payment ID on an existing enrolment:
+    // update the same enrolment and NEVER trigger another onboarding call.
+    if (wasAlreadyEnrolled && !isUpgrade) {
+      const existingTot = lead.sale?.tot || lead.money?.tot || tot;
+      const prevAmt = lead.sale?.amt ?? lead.money?.amt ?? 0;
+      const nextAmt =
+        rawPayload.cumulativeAmountPaid !== undefined
+          ? Math.min(existingTot, Number(rawPayload.cumulativeAmountPaid) || prevAmt)
+          : round2(prevAmt + amt);
+      const nextOut = Math.max(0, round2(existingTot - nextAmt));
+      const nextPayIds = [...prevPayIds, payId];
+      const nextInstCount = Math.max(
+        nextPayIds.length,
+        (parseInstCount(lead.sale?.inst) || 1) + 1
+      );
+      const nextInstLabel =
+        nextOut <= 0.01 ? 'Completed' : `Paid ${nextInstCount} instalments`;
+
+      if (lead.sale) {
+        lead.sale = {
+          ...lead.sale,
+          amt: nextAmt,
+          out: nextOut,
+          inst: nextInstLabel,
+          fin: nextOut <= 0.01 ? 'Completed' : 'Active',
+          status: nextOut <= 0.01 ? 'Completed payment' : 'Active',
+          paymentIds: nextPayIds,
+        };
+      }
+      if (lead.money) {
+        lead.money = {
+          ...lead.money,
+          tot: existingTot,
+          amt: nextAmt,
+          out: nextOut,
+        };
+      } else {
+        lead.money = {
+          tot: existingTot,
+          amt: nextAmt,
+          out: nextOut,
+          n: lead.sale?.arr?.length || instCount,
+          plan: lead.sale?.plan || planLabel,
+          cur,
+        };
+      }
+      if (nextOut > 0.01) {
+        const nextDue = new Date(now);
+        nextDue.setMonth(nextDue.getMonth() + 1);
+        lead.balance = nextDue.toISOString();
+      } else {
+        lead.balance = null;
+      }
+      lead.pay = 'Paid';
+      lead.cart = null;
+      lead.lastD = nowIso;
+      lead.events.push({
+        d: nowIso,
+        who: 'Stripe / Zapier',
+        txt: `Instalment #${nextInstCount} received (${cur}${amt}). Total paid ${cur}${nextAmt} of ${cur}${existingTot}${nextOut > 0.01 ? `, ${cur}${nextOut} remaining` : ' — balance cleared'}`,
+        cls: 'g',
+      });
+
+      await saveLead(lead);
+      await appendWebhookLog({
+        id: hookId,
+        d: nowIso,
+        way: 'Zapier → CRM',
+        name: 'payment.confirmed',
+        leadId: lead.id,
+        leadName: `${lead.first} ${lead.last}`.trim(),
+        source: 'Payment',
+        result: 'updated',
+        res: `Instalment #${nextInstCount} · ${cur}${amt} (no duplicate onboarding call)`,
+      });
+      return { ok: true, event, action: 'instalment_updated', lead };
+    }
+
+    if (isUpgrade && lead.sale && lead.deal) {
+      lead.sales = [...(lead.sales || []), lead.sale];
+      lead.hist = [...(lead.hist || []), lead.deal];
     }
 
     lead.sale = {
@@ -289,7 +590,10 @@ export async function processZapierWebhook(
       infl: pickStr(rawPayload, ['influence', 'infl']),
       sess: pickStr(rawPayload, ['sessionOfInfluence', 'sess'], lead.cc ? `Clarity with ${lead.cc}` : ''),
       ref: pickStr(rawPayload, ['referrer', 'ref']),
-      status: 'Completed payment',
+      status: out <= 0.01 ? 'Completed payment' : 'Active',
+      fin: out <= 0.01 ? 'Completed' : 'Active',
+      inst: instCount > 1 ? 'Paid 1 instalment' : 'Completed',
+      paymentIds: [payId],
       loc: lead.country,
       crm: 1,
       arr: Array.from({ length: instCount }, () => Math.round((tot / instCount) * 100) / 100),
@@ -311,22 +615,21 @@ export async function processZapierWebhook(
       ba: lead.baWas || lead.ba,
       cc: lead.clarityD && lead.paidD >= lead.clarityD ? lead.cc : '',
       ea: lead.ea,
-      caller: lead.caller || callerOf(state.users, lead.region),
+      caller: lead.caller || callerOf(meta.users, lead.region),
       clarity: lead.clarityD && lead.paidD >= lead.clarityD ? lead.clarityD : null,
       landed: lead.createdD,
       paid: lead.paidD,
       ai: Boolean(lead.ai && lead.ai.st === 'Done'),
-      up: 0,
+      up: isUpgrade ? 1 : 0,
     };
     lead.lastD = nowIso;
     lead.events.push({
       d: nowIso,
       who: 'Zapier (Payment)',
-      txt: `Payment confirmed: ${product} (${cur}${amt} of ${cur}${tot}). Handed to Participant Support`,
+      txt: `${isUpgrade ? 'Upgraded' : 'Payment confirmed'}: ${product} (${cur}${amt} of ${cur}${tot}). Handed to Participant Support`,
       cls: 'g',
     });
 
-    const payId = pickStr(rawPayload, ['paymentId', 'payment_id', 'stripePaymentId'], `pay-${lead.id}-${Date.now()}`);
     const payEventId = `${payId}:payment`;
     const payBody: Record<string, unknown> = {
       event: 'payment.confirmed',
@@ -339,29 +642,33 @@ export async function processZapierWebhook(
         currency: cur === '$' ? 'USD' : 'GBP',
         paid_at: lead.paidD,
       },
-      lead: buildLeadPayload(lead, state.campaigns),
+      lead: buildLeadPayload(lead, meta.campaigns),
     };
-    if (isDispatchEnabled()) {
-      lead.aiDispatch = {
-        status: 'pending',
-        eventId: payEventId,
-        event: 'payment.confirmed',
-        tries: 0,
-        updatedAt: nowIso,
-        payload: payBody,
-      };
-    } else {
-      lead.aiDispatch = {
-        status: 'skipped',
-        eventId: payEventId,
-        event: 'payment.confirmed',
-        tries: 0,
-        updatedAt: nowIso,
-      };
+
+    // Never dispatch another onboarding call if this lead was already enrolled (e.g. upgrade or prior enrolment).
+    if (!wasAlreadyEnrolled) {
+      if (isDispatchEnabled()) {
+        lead.aiDispatch = {
+          status: 'pending',
+          eventId: payEventId,
+          event: 'payment.confirmed',
+          tries: 0,
+          updatedAt: nowIso,
+          payload: payBody,
+        };
+      } else {
+        lead.aiDispatch = {
+          status: 'skipped',
+          eventId: payEventId,
+          event: 'payment.confirmed',
+          tries: 0,
+          updatedAt: nowIso,
+        };
+      }
     }
 
     await saveLead(lead);
-    if (isDispatchEnabled()) {
+    if (!wasAlreadyEnrolled && isDispatchEnabled()) {
       void dispatchLeadEvent(lead, payBody).catch(() => undefined);
     }
     await appendWebhookLog({
@@ -372,6 +679,7 @@ export async function processZapierWebhook(
       leadId: lead.id,
       leadName: `${lead.first} ${lead.last}`.trim(),
       source: 'Payment',
+      result: 'updated',
       res: `${product} · ${cur}${amt}`,
     });
     return { ok: true, event, action: 'payment_confirmed', lead };
@@ -414,14 +722,15 @@ export async function processZapierWebhook(
       leadId: lead.id,
       leadName: `${lead.first} ${lead.last}`.trim(),
       source: src,
+      result: 'updated',
       res: `Matched existing lead (${lead.id})`,
     });
     return { ok: true, event, action: 'merged_existing', lead };
   }
 
   // Brand-new lead from Zapier
-  const baPool = state.users.filter((u) => u.active && u.role === 'ba' && u.region === region);
-  const ptr = state.settings.rrPtr[region] || 0;
+  const baPool = meta.users.filter((u) => u.active && u.role === 'ba' && u.region === region);
+  const ptr = meta.settings.rrPtr[region] || 0;
   const assignedBa = baPool.length ? baPool[ptr % baPool.length].name : '';
   const isFreeWeek = src === '1 Week Free Internship';
   const isCalendly = src === 'Clarity Calendly';
@@ -448,12 +757,13 @@ export async function processZapierWebhook(
     clarityIso = Number.isNaN(Date.parse(rawClarity))
       ? new Date(now.getTime() + 864e5).toISOString()
       : new Date(rawClarity).toISOString();
-    const ccUser = pickCC(state.users, state.leads, region, clarityIso);
+    const dayLeads = fullSnap ? fullSnap.leads : await loadClarityLeadsForDay(clarityIso);
+    const ccUser = pickCC(meta.users, dayLeads, region, clarityIso);
     if (ccUser) {
       ccName = ccUser.name;
       eaName = ccUser.ea || (region === 'NA' ? 'Taiwo' : 'Rita');
     }
-    callerName = callerOf(state.users, region);
+    callerName = callerOf(meta.users, region);
   }
 
   const interestList = Array.isArray(rawPayload.interests)
@@ -527,11 +837,11 @@ export async function processZapierWebhook(
   };
 
   if (!isFreeWeek && baPool.length) {
-    state.settings.rrPtr[region] = ptr + 1;
-    await saveSettings(state.settings);
+    meta.settings.rrPtr[region] = ptr + 1;
+    await saveSettings(meta.settings);
   }
 
-  const matchedCamp = state.campaigns
+  const matchedCamp = meta.campaigns
     .filter((c) => c.src === src && c.reg === region && c.on)
     .pop();
   if (matchedCamp) newLead.camp6 = matchedCamp.id;
@@ -544,7 +854,7 @@ export async function processZapierWebhook(
         event: 'lead.created',
         event_id: firstEventId,
         occurred_at: nowIso,
-        lead: buildLeadPayload(newLead, state.campaigns, nowIso),
+        lead: buildLeadPayload(newLead, meta.campaigns, nowIso),
       };
       newLead.aiDispatch = {
         status: 'pending',
@@ -577,6 +887,7 @@ export async function processZapierWebhook(
     leadId: newLead.id,
     leadName: `${newLead.first} ${newLead.last}`.trim(),
     source: src,
+    result: 'created',
     res: isFreeWeek
       ? 'Held for Free Internship (Ummi)'
       : `Assigned to ${assignedBa || 'round robin'} (${region})`,

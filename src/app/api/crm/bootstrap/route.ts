@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { sanitizeLeadForUser } from '@/lib/ai-calls/client';
+import { canAccessBi, sanitizeLeadForUser } from '@/lib/ai-calls/client';
 import { getSignedInCrmSession } from '@/lib/auth/session';
 import { compactLead, loadCrmMeta, loadCrmSnapshot, loadLeadsPage } from '@/lib/db/crm-store';
 
@@ -23,7 +23,7 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ ok: false, needsSignIn: true }, { status: 401 });
     }
 
-    const isSuper = me.role === 'admin' || me.role === 'cx' || Boolean(me.manage);
+    const isAdminOrBi = canAccessBi(me);
     const page = await loadLeadsPage(rawLimit);
 
     return NextResponse.json({
@@ -34,11 +34,11 @@ export async function GET(req: NextRequest) {
       leads: page.leads.map((l) => compactLead(sanitizeLeadForUser(l, me, meta.settings))),
       nextCursor: page.nextCursor,
       deletedIds: page.deletedIds || [],
-      webhooks: isSuper || me.bi ? meta.webhooks : [],
+      webhooks: isAdminOrBi ? meta.webhooks : [],
       campaigns: meta.campaigns,
       settings: meta.settings,
       zapier:
-        isSuper || me.bi
+        isAdminOrBi
           ? {
               endpoint: `${req.nextUrl.origin}/api/webhooks/zapier`,
               configured: Boolean(process.env.ZAPIER_WEBHOOK_SECRET),
@@ -57,7 +57,7 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ ok: false, needsSignIn: true }, { status: 401 });
   }
 
-  const isSuper = me.role === 'admin' || me.role === 'cx' || Boolean(me.manage);
+  const isAdminOrBi = canAccessBi(me);
 
   return NextResponse.json({
     ok: true,
@@ -66,11 +66,11 @@ export async function GET(req: NextRequest) {
     users: snap.users.filter((u) => u.active),
     leads: snap.leads.map((l) => compactLead(sanitizeLeadForUser(l, me, snap.settings))),
     nextCursor: null,
-    webhooks: isSuper || me.bi ? snap.webhooks : [],
+    webhooks: isAdminOrBi ? snap.webhooks : [],
     campaigns: snap.campaigns,
     settings: snap.settings,
     zapier:
-      isSuper || me.bi
+      isAdminOrBi
         ? {
             endpoint: `${req.nextUrl.origin}/api/webhooks/zapier`,
             configured: Boolean(process.env.ZAPIER_WEBHOOK_SECRET),

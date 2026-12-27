@@ -98,9 +98,14 @@ const typeLabel = (t) =>
         ? 'Browser test'
         : 'First call';
 
-export function createBiController({ getBoot, getLeads, getRole, getCanClose, closeBI, toast, modal, mclose }) {
+export function createBiController({ getBoot, getLeads, getRole, getCanClose, closeBI, openLead, toast, modal, mclose }) {
   let tab = 'ov';
   let filterOutcome = '';
+  let whFilterEvent = '';
+  let whFilterSource = '';
+  let whFilterResult = '';
+  let whSearch = '';
+  let liveHooks = null;
   let page = 1;
   let timer = null;
   let active = false;
@@ -208,8 +213,16 @@ export function createBiController({ getBoot, getLeads, getRole, getCanClose, cl
         const d = await apiGet(`onboarding?page=${page}`);
         if (d) cache.on = d;
       } else if (tab === 'wh') {
-        const d = await apiGet(`events?page=${page}`);
-        if (d) cache.wh = d;
+        const [whRes, apiEvents] = await Promise.all([
+          fetch('/api/crm/webhooks', { cache: 'no-store' })
+            .then((r) => (r.ok ? r.json() : null))
+            .catch(() => null),
+          apiGet(`events?page=${page}`).catch(() => null),
+        ]);
+        if (whRes && Array.isArray(whRes.webhooks)) {
+          liveHooks = whRes.webhooks;
+        }
+        if (apiEvents) cache.wh = apiEvents;
       } else if (tab === 'set') {
         const d = await apiGet('settings');
         if (d) {
@@ -242,8 +255,37 @@ export function createBiController({ getBoot, getLeads, getRole, getCanClose, cl
     </div>`;
   }
 
+  const RESULT_TONE = {
+    created: 'ok',
+    updated: 'cold',
+    duplicate: 'gr',
+    failed: 'hot',
+  };
+
+  function normWhResult(h) {
+    if (h && ['created', 'updated', 'duplicate', 'failed'].includes(h.result)) {
+      return h.result;
+    }
+    const text = `${h?.error || ''} ${h?.res || ''}`.toLowerCase();
+    if (h?.bad && /fail|error|unauthor|not found|invalid|rejected/.test(text)) return 'failed';
+    if (/duplicate|ignored/.test(text)) return 'duplicate';
+    if (/assigned|new lead|created|held for free/.test(text)) return 'created';
+    return 'updated';
+  }
+
+  function normWhZap(h) {
+    const ev = String(h?.name || '').toLowerCase();
+    if (ev === 'form.submitted' || ev === 'lead.created') return 'Lead forms';
+    if (ev.startsWith('booking.') || ev.startsWith('calendly.') || ev.startsWith('invitee.')) {
+      return 'Calendly bookings';
+    }
+    if (ev.startsWith('payment.') || ev === 'checkout.abandoned') return 'Payments & checkout';
+    if (ev === 'call.completed') return 'AI call results';
+    return 'Other';
+  }
+
   function renderBody() {
-    if (unreachable) {
+    if (unreachable && tab !== 'wh') {
       return '<div class="card" role="alert"><h3 style="margin-top:0">Call system not reachable</h3><p class="muted" style="margin:6px 0 0">The rest of the CRM continues working normally. This view will retry automatically every 5 seconds.</p></div>';
     }
 
@@ -376,31 +418,109 @@ export function createBiController({ getBoot, getLeads, getRole, getCanClose, cl
     if (tab === 'wh') {
       const d = cache.wh;
       const boot = getBoot();
-      const hooks = (boot && boot.webhooks) || [];
-      const failedDispatches = (getLeads() || []).filter((l) => l.aiDispatch && l.aiDispatch.status === 'failed');
+      const rawHooks = Array.isArray(liveHooks) ? liveHooks : (boot && boot.webhooks) || [];
+      const allHooks = rawHooks.map((h) => ({
+        ...h,
+        _res: normWhResult(h),
+        _zap: normWhZap(h),
+        _src: h.source || h.way || 'Zapier',
+        _err: h.error || (normWhResult(h) === 'failed' ? h.res || 'Failed' : ''),
+      }));
+
+      const zapNames = ['Lead forms', 'Calendly bookings', 'Payments & checkout', 'AI call results'];
+      const zapCards = `<div class="grid g4" style="margin-bottom:16px">${zapNames
+        .map((zn) => {
+          const matching = allHooks.filter((h) => h._zap === zn);
+          const latest = matching[0];
+          return `<div class="card" style="padding:14px 16px">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+              <strong style="font-size:13.5px">${esc(zn)}</strong>
+              ${latest ? pill(latest._res, RESULT_TONE[latest._res]) : pill('Idle', 'gr')}
+            </div>
+            <div class="small muted" style="margin-top:6px">Last received: <b>${latest ? esc(fmtTime(latest.d)) : 'Never'}</b></div>
+            <div class="small muted" style="margin-top:2px">${matching.length} event${matching.length === 1 ? '' : 's'} logged</div>
+          </div>`;
+        })
+        .join('')}</div>`;
+
       const zapCard = boot && boot.zapier
-        ? `<div class="zap-card"><h3>Live Zapier Ingestion Endpoint</h3><p class="sub" style="margin:4px 0 6px">Events supported: <code>form.submitted</code>, <code>booking.created</code>, <code>payment.confirmed</code>, <code>checkout.abandoned</code>. AI call results arrive on <code>/api/webhooks/ai-calls</code>.</p><div class="zap-url"><b>POST</b> ${esc(boot.zapier.endpoint)} &nbsp;&middot;&nbsp; Header: <code>x-zapier-secret</code></div></div>`
+        ? `<div class="zap-card" style="margin-bottom:16px"><h3>Live Zapier Endpoint</h3><p class="sub" style="margin:4px 0 6px">Events: <code>form.submitted</code>, <code>booking.created</code>, <code>booking.rescheduled</code>, <code>booking.canceled</code>, <code>payment.confirmed</code>, <code>payment.failed</code>, <code>payment.refunded</code>, <code>checkout.abandoned</code>.</p><div class="zap-url"><b>POST</b> ${esc(boot.zapier.endpoint)} &nbsp;&middot;&nbsp; Auth via <code>Authorization: Bearer &lt;secret&gt;</code> or <code>x-zapier-secret</code></div></div>`
         : '';
+
+      const eventOpts = [...new Set(allHooks.map((h) => h.name).filter(Boolean))].sort();
+      const sourceOpts = [...new Set(allHooks.map((h) => h._src).filter(Boolean))].sort();
+      const qLow = whSearch.trim().toLowerCase();
+      const filtered = allHooks.filter((h) => {
+        if (whFilterEvent && h.name !== whFilterEvent) return false;
+        if (whFilterSource && h._src !== whFilterSource) return false;
+        if (whFilterResult && h._res !== whFilterResult) return false;
+        if (qLow) {
+          const hay = `${h.leadName || ''} ${h.leadId || ''} ${h._err || ''} ${h.res || ''} ${h.name || ''} ${h._src || ''}`.toLowerCase();
+          if (!hay.includes(qLow)) return false;
+        }
+        return true;
+      });
+
+      const hasFilters = Boolean(whFilterEvent || whFilterSource || whFilterResult || whSearch.trim());
+      const filterBar = `<div class="toolbar" style="margin-bottom:12px;flex-wrap:wrap;gap:8px">
+        <select class="field" id="wh-ev-filter" aria-label="Filter by event">
+          <option value="">All events</option>
+          ${eventOpts.map((ev) => `<option value="${esc(ev)}" ${whFilterEvent === ev ? 'selected' : ''}>${esc(ev)}</option>`).join('')}
+        </select>
+        <select class="field" id="wh-src-filter" aria-label="Filter by source">
+          <option value="">All sources</option>
+          ${sourceOpts.map((s) => `<option value="${esc(s)}" ${whFilterSource === s ? 'selected' : ''}>${esc(s)}</option>`).join('')}
+        </select>
+        <select class="field" id="wh-res-filter" aria-label="Filter by result">
+          <option value="">All results</option>
+          ${['created', 'updated', 'duplicate', 'failed'].map((r) => `<option value="${r}" ${whFilterResult === r ? 'selected' : ''}>${r}</option>`).join('')}
+        </select>
+        <input class="field" id="wh-search" type="search" placeholder="Search lead or error..." value="${esc(whSearch)}" style="min-width:190px;flex:1" />
+        <button class="btn sm line" id="wh-refresh-btn" type="button">Refresh</button>
+        ${hasFilters ? '<button class="btn sm line" id="wh-clear-btn" type="button">Clear</button>' : ''}
+      </div>`;
+
+      const failedDispatches = (getLeads() || []).filter((l) => l.aiDispatch && l.aiDispatch.status === 'failed');
       const failedHtml = failedDispatches.length
         ? `<h3 style="margin:18px 0 10px">Failed AI dispatches</h3>` +
           tbl(
             ['Lead', 'Event', 'Tries', 'Error'],
-            failedDispatches.map((l) => `<tr><td><b>${esc(l.first)} ${esc(l.last)}</b><br><small class="muted">${esc(l.id)}</small></td><td><code>${esc(l.aiDispatch.event)}</code></td><td>${esc(l.aiDispatch.tries)}</td><td class="small">${esc(l.aiDispatch.lastError || 'Failed')}</td></tr>`)
+            failedDispatches.map((l) => `<tr><td><a href="#" data-wh-lead="${esc(l.id)}" style="color:var(--brand);font-weight:600;text-decoration:underline">${esc(l.first)} ${esc(l.last)}</a><br><small class="muted">${esc(l.id)}</small></td><td><code>${esc(l.aiDispatch.event)}</code></td><td>${esc(l.aiDispatch.tries)}</td><td class="small" style="color:var(--hot-fg)">${esc(l.aiDispatch.lastError || 'Failed')}</td></tr>`)
           )
         : '';
-      const crmHooksHtml = `<h3 style="margin:18px 0 10px">CRM webhook log</h3>` +
+      const crmHooksHtml =
+        `<div style="display:flex;justify-content:space-between;align-items:baseline;margin:12px 0 8px"><h3 style="margin:0">Webhook log</h3><span class="small muted">Showing ${Math.min(100, filtered.length)} of ${filtered.length} matching events</span></div>` +
+        filterBar +
         tbl(
-          ['Time', 'From and to', 'Event', 'Lead', 'Result'],
-          hooks.slice(0, 50).map((h) => `<tr><td class="small">${esc(fmtTime(h.d))}</td><td class="small">${esc(h.way)}</td><td><code>${esc(h.name)}</code></td><td class="small">${esc(h.leadName)} ${esc(h.leadId)}</td><td class="small" ${h.bad ? 'style="color:var(--hot-fg)"' : ''}>${esc(h.res)}</td></tr>`)
+          ['Time', 'Event', 'Source', 'Lead', 'Result', 'Error'],
+          filtered.slice(0, 100).map((h) => {
+            const leadCell = h.leadId
+              ? `<a href="#" data-wh-lead="${esc(h.leadId)}" style="color:var(--brand);font-weight:600;text-decoration:underline">${esc(h.leadName || h.leadId)}</a><br><small class="muted">${esc(h.leadId)}</small>`
+              : `<span class="small">${esc(h.leadName || '–')}</span>`;
+            const detail = h.res && h.res !== h._err ? `<div class="small muted" style="margin-top:3px">${esc(h.res)}</div>` : '';
+            const errCell = h._err
+              ? `<span class="small" style="color:var(--hot-fg)">${esc(h._err)}</span>`
+              : '<span class="small muted">–</span>';
+            return `<tr>
+              <td class="small" style="white-space:nowrap">${esc(fmtTime(h.d))}</td>
+              <td><code>${esc(h.name || '–')}</code></td>
+              <td class="small">${esc(h._src)}</td>
+              <td>${leadCell}</td>
+              <td>${pill(h._res, RESULT_TONE[h._res])}${detail}</td>
+              <td>${errCell}</td>
+            </tr>`;
+          })
         );
       const apiEvents = d && d.items ? d.items : [];
-      const apiEventsHtml = `<h3 style="margin:22px 0 10px">AI Call System event log</h3>` +
-        tbl(
-          ['Time', 'From and to', 'Event', 'Person', 'Result'],
-          apiEvents.map((e) => `<tr><td class="small">${esc(fmtTime(e.created_at))}</td><td class="small">${esc(e.direction)}</td><td><code>${esc(e.name)}</code></td><td class="small">${esc(e.person || '–')}</td><td class="small">${e.is_problem ? pill(e.result, 'hot') : esc(e.result)}</td></tr>`)
-        ) +
-        pager(d);
-      return zapCard + failedHtml + crmHooksHtml + apiEventsHtml;
+      const apiEventsHtml = unreachable
+        ? `<h3 style="margin:22px 0 8px">AI Call System event log</h3><div class="card muted">AI Call System is currently offline/unreachable; CRM Zapier webhook logs above remain live.</div>`
+        : `<h3 style="margin:22px 0 10px">AI Call System event log</h3>` +
+          tbl(
+            ['Time', 'From and to', 'Event', 'Person', 'Result'],
+            apiEvents.map((e) => `<tr><td class="small">${esc(fmtTime(e.created_at))}</td><td class="small">${esc(e.direction)}</td><td><code>${esc(e.name)}</code></td><td class="small">${esc(e.person || '–')}</td><td class="small">${e.is_problem ? pill(e.result, 'hot') : esc(e.result)}</td></tr>`)
+          ) +
+          pager(d);
+      return zapCard + zapCards + failedHtml + crmHooksHtml + apiEventsHtml;
     }
 
     if (tab === 'set') {
@@ -622,6 +742,64 @@ export function createBiController({ getBoot, getLeads, getRole, getCanClose, cl
         filterOutcome = outFilter.value;
         page = 1;
         void loadAndRender(true);
+      };
+    }
+
+    el.querySelectorAll('[data-wh-lead]').forEach((lnk) => {
+      lnk.onclick = (e) => {
+        e.preventDefault();
+        const id = lnk.getAttribute('data-wh-lead');
+        if (!id) return;
+        closeBI();
+        if (openLead) openLead(id);
+      };
+    });
+    const whEv = el.querySelector('#wh-ev-filter');
+    if (whEv) {
+      whEv.onchange = () => {
+        whFilterEvent = whEv.value;
+        render();
+      };
+    }
+    const whSrc = el.querySelector('#wh-src-filter');
+    if (whSrc) {
+      whSrc.onchange = () => {
+        whFilterSource = whSrc.value;
+        render();
+      };
+    }
+    const whRes = el.querySelector('#wh-res-filter');
+    if (whRes) {
+      whRes.onchange = () => {
+        whFilterResult = whRes.value;
+        render();
+      };
+    }
+    const whSearchEl = el.querySelector('#wh-search');
+    if (whSearchEl) {
+      whSearchEl.oninput = () => {
+        whSearch = whSearchEl.value;
+        const pos = whSearchEl.selectionStart || whSearch.length;
+        render();
+        const nextEl = document.getElementById('wh-search');
+        if (nextEl) {
+          nextEl.focus();
+          nextEl.setSelectionRange(pos, pos);
+        }
+      };
+    }
+    const whRefresh = el.querySelector('#wh-refresh-btn');
+    if (whRefresh) {
+      whRefresh.onclick = () => void loadAndRender(true);
+    }
+    const whClear = el.querySelector('#wh-clear-btn');
+    if (whClear) {
+      whClear.onclick = () => {
+        whFilterEvent = '';
+        whFilterSource = '';
+        whFilterResult = '';
+        whSearch = '';
+        render();
       };
     }
 
