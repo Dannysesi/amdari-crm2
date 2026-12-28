@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { cookies } from 'next/headers';
-import { loadCrmMeta, saveUser, type CrmUser } from '@/lib/db/crm-store';
+import { loadCrmConfigMeta, saveUser, type CrmUser } from '@/lib/db/crm-store';
 
 export const CRM_SESSION_COOKIE = 'amdari_crm_session';
 export const CRM_STATE_COOKIE = 'amdari_crm_sso_state';
@@ -91,7 +91,7 @@ function normName(s: string): string {
 export async function matchOrProvisionCrmUser(
   member: CommsMemberProfile
 ): Promise<CrmUser | null> {
-  const snap = await loadCrmMeta();
+  const snap = await loadCrmConfigMeta();
   const emailLow = String(member.email || '').toLowerCase().trim();
   const memberNameNorm = normName(member.name);
   const firstNorm = normName(member.firstName || member.name.split(/\s+/)[0] || '');

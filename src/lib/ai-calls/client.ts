@@ -3,6 +3,7 @@ import type { NextRequest } from 'next/server';
 import {
   appendWebhookLog,
   loadCrmSnapshot,
+  loadPendingDispatchLeads,
   saveLead,
   type CrmCampaign,
   type CrmLead,
@@ -52,7 +53,8 @@ export function verifySignedRequest(
 }
 
 export function isDispatchEnabled(): boolean {
-  return String(process.env.AI_CALLS_DISPATCH || 'off').trim().toLowerCase() === 'on';
+  const v = String(process.env.AI_CALLS_DISPATCH || 'off').trim().toLowerCase();
+  return v === 'on' || v === 'true' || v === '1' || v === 'yes';
 }
 
 export function getAiCallsApiUrl(): string {
@@ -263,12 +265,14 @@ export async function retryPendingDispatches(
   snap?: CrmSnapshot,
   fetcher: typeof fetch = fetch
 ): Promise<{ checked: number; sent: number; failed: number }> {
-  const state = snap || (await loadCrmSnapshot());
+  const pendingLeads = snap
+    ? snap.leads.filter((l) => l.aiDispatch?.status === 'pending' && Boolean(l.aiDispatch.payload))
+    : await loadPendingDispatchLeads();
   let checked = 0;
   let sent = 0;
   let failed = 0;
 
-  for (const lead of state.leads) {
+  for (const lead of pendingLeads) {
     const d = lead.aiDispatch;
     if (!d || d.status !== 'pending' || !d.payload) continue;
     checked += 1;

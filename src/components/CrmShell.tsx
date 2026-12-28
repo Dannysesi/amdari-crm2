@@ -5,6 +5,7 @@ import { useEffect, useState } from 'react';
 interface BootResponse {
   ok?: boolean;
   needsSignIn?: boolean;
+  error?: string;
   backend?: 'firestore' | 'local';
   me?: {
     id: string;
@@ -17,16 +18,131 @@ interface BootResponse {
   leads?: Array<{ id?: string }>;
   nextCursor?: string | null;
   deletedIds?: string[];
+  packBuiltAt?: string | null;
+  deltaOnly?: boolean;
+  incrementalDelta?: boolean;
+  syncedAt?: string;
+  syncKey?: string;
   webhooks?: unknown[];
   campaigns?: unknown[];
   settings?: unknown;
   zapier?: { endpoint: string; configured: boolean } | null;
 }
 
+const IDB_NAME = 'amdari-crm-cache-v1';
+const IDB_STORE = 'packs';
+const IDB_PACK_KEY = 'base-pack';
+const IDB_BOOT_KEY = 'boot-snapshot';
+
+interface CachedPackRecord {
+  builtAt: string;
+  leads: Array<{ id?: string }>;
+}
+
+interface CachedBootRecord {
+  savedAt: string;
+  syncedAt: string;
+  syncKey: string;
+  packBuiltAt?: string | null;
+  boot: BootResponse;
+}
+
+function withIdbStore<T>(
+  mode: IDBTransactionMode,
+  fn: (store: IDBObjectStore, resolve: (val: T) => void) => void,
+  fallback: T
+): Promise<T> {
+  if (typeof window === 'undefined' || !('indexedDB' in window)) return Promise.resolve(fallback);
+  return new Promise((resolve) => {
+    try {
+      const req = window.indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) {
+          db.createObjectStore(IDB_STORE);
+        }
+      };
+      req.onerror = () => resolve(fallback);
+      req.onsuccess = () => {
+        const db = req.result;
+        try {
+          const tx = db.transaction(IDB_STORE, mode);
+          tx.onabort = () => {
+            db.close();
+            resolve(fallback);
+          };
+          tx.onerror = () => {
+            db.close();
+            resolve(fallback);
+          };
+          fn(tx.objectStore(IDB_STORE), (val) => {
+            db.close();
+            resolve(val);
+          });
+        } catch {
+          db.close();
+          resolve(fallback);
+        }
+      };
+    } catch {
+      resolve(fallback);
+    }
+  });
+}
+
+function readIdbKey<T>(key: string): Promise<T | null> {
+  return withIdbStore<T | null>(
+    'readonly',
+    (store, resolve) => {
+      const req = store.get(key);
+      req.onsuccess = () => resolve((req.result as T | undefined) ?? null);
+      req.onerror = () => resolve(null);
+    },
+    null
+  );
+}
+
+function writeIdbKey(key: string, val: unknown): Promise<void> {
+  return withIdbStore<void>(
+    'readwrite',
+    (store, resolve) => {
+      const req = store.put(val, key);
+      req.onsuccess = () => resolve();
+      req.onerror = () => resolve();
+    },
+    undefined
+  );
+}
+
+function deleteIdbKey(key: string): Promise<void> {
+  return withIdbStore<void>(
+    'readwrite',
+    (store, resolve) => {
+      const req = store.delete(key);
+      req.onsuccess = () => resolve();
+      req.onerror = () => resolve();
+    },
+    undefined
+  );
+}
+
+async function readCachedPack(): Promise<CachedPackRecord | null> {
+  const val = await readIdbKey<CachedPackRecord>(IDB_PACK_KEY);
+  return val && val.builtAt && Array.isArray(val.leads) ? val : null;
+}
+
+async function readCachedBoot(): Promise<CachedBootRecord | null> {
+  const val = await readIdbKey<CachedBootRecord>(IDB_BOOT_KEY);
+  return val && val.boot && Array.isArray(val.boot.leads) ? val : null;
+}
+
 export default function CrmShell() {
-  const [status, setStatus] = useState<'loading' | 'auth' | 'ready'>('loading');
+  const [status, setStatus] = useState<'loading' | 'auth' | 'error' | 'ready'>('loading');
   const [boot, setBoot] = useState<BootResponse | null>(null);
+  const [fallbackCache, setFallbackCache] = useState<CachedBootRecord | null>(null);
+  const [cachedBannerAt, setCachedBannerAt] = useState<string | null>(null);
   const [authError, setAuthError] = useState('');
+  const [loadError, setLoadError] = useState('');
   const [loadingMsg, setLoadingMsg] = useState('Checking your Amdari Comms session...');
 
   useEffect(() => {
@@ -39,47 +155,116 @@ export default function CrmShell() {
 
     let cancelled = false;
     (async () => {
+      let cachedBoot: CachedBootRecord | null = null;
       try {
-        const res = await fetch('/api/crm/bootstrap?chunked=1&limit=2000', { cache: 'no-store' });
-        const data = (await res.json()) as BootResponse;
+        const [cachedPack, bootSnap] = await Promise.all([readCachedPack(), readCachedBoot()]);
+        cachedBoot = bootSnap;
+        if (!cancelled && bootSnap) setFallbackCache(bootSnap);
+
+        const qs = new URLSearchParams({ chunked: '1', limit: '2000' });
+        if (cachedPack?.builtAt) {
+          qs.set('knownBuiltAt', cachedPack.builtAt);
+          if (
+            bootSnap?.syncedAt &&
+            bootSnap?.syncKey &&
+            bootSnap.packBuiltAt === cachedPack.builtAt
+          ) {
+            qs.set('knownSyncedAt', bootSnap.syncedAt);
+            qs.set('knownSyncKey', bootSnap.syncKey);
+          }
+        }
+
+        const res = await fetch(`/api/crm/bootstrap?${qs.toString()}`, { cache: 'no-store' });
+        const data = (await res.json().catch(() => ({}))) as BootResponse;
         if (cancelled) return;
-        if (!res.ok || data.needsSignIn || !data.ok) {
+        if (res.status === 401 || data.needsSignIn) {
+          void deleteIdbKey(IDB_BOOT_KEY);
+          setFallbackCache(null);
           setStatus('auth');
+          return;
+        }
+        if (!res.ok || !data.ok) {
+          setLoadError(data.error || `Could not load CRM data (HTTP ${res.status}).`);
+          setStatus('error');
           return;
         }
 
         const leadMap = new Map<string, { id?: string }>();
-        if (Array.isArray(data.leads)) {
-          for (const l of data.leads) {
+        const deleted = new Set(Array.isArray(data.deletedIds) ? data.deletedIds : []);
+
+        if (
+          data.deltaOnly &&
+          data.incrementalDelta &&
+          cachedBoot?.boot?.leads &&
+          data.syncKey &&
+          cachedBoot.syncKey === data.syncKey
+        ) {
+          for (const l of cachedBoot.boot.leads) {
             if (l?.id) leadMap.set(l.id, l);
           }
-        }
-        const deleted = new Set(Array.isArray(data.deletedIds) ? data.deletedIds : []);
-        let cursor = data.nextCursor || null;
-
-        while (cursor && !cancelled) {
-          setLoadingMsg(`Loading CRM pipeline (${leadMap.size.toLocaleString()} leads loaded)...`);
-          const pageRes = await fetch(
-            `/api/crm/leads?limit=2000&after=${encodeURIComponent(cursor)}`,
-            { cache: 'no-store' }
-          );
-          if (!pageRes.ok) {
-            throw new Error(`Failed loading leads page (${pageRes.status})`);
-          }
-          const pageData = (await pageRes.json()) as {
-            ok?: boolean;
-            leads?: Array<{ id?: string }>;
-            nextCursor?: string | null;
-          };
-          if (!pageData.ok) {
-            throw new Error('Failed loading leads page');
-          }
-          if (Array.isArray(pageData.leads)) {
-            for (const l of pageData.leads) {
+          if (Array.isArray(data.leads)) {
+            for (const l of data.leads) {
               if (l?.id) leadMap.set(l.id, l);
             }
           }
-          cursor = pageData.nextCursor || null;
+        } else if (
+          data.deltaOnly &&
+          cachedPack &&
+          data.packBuiltAt &&
+          data.packBuiltAt === cachedPack.builtAt
+        ) {
+          for (const l of cachedPack.leads) {
+            if (l?.id) leadMap.set(l.id, l);
+          }
+          if (Array.isArray(data.leads)) {
+            for (const l of data.leads) {
+              if (l?.id) leadMap.set(l.id, l);
+            }
+          }
+        } else {
+          if (Array.isArray(data.leads)) {
+            for (const l of data.leads) {
+              if (l?.id) leadMap.set(l.id, l);
+            }
+          }
+          let cursor = data.nextCursor || null;
+
+          while (cursor && !cancelled) {
+            const isDeltaPage = cursor.startsWith('delta:');
+            if (isDeltaPage && data.packBuiltAt) {
+              void writeIdbKey(IDB_PACK_KEY, {
+                builtAt: data.packBuiltAt,
+                leads: Array.from(leadMap.values()),
+              });
+            }
+            setLoadingMsg(`Loading CRM pipeline (${leadMap.size.toLocaleString()} leads loaded)...`);
+            const pageRes = await fetch(
+              `/api/crm/leads?limit=2000&after=${encodeURIComponent(cursor)}`,
+              { cache: 'no-store' }
+            );
+            if (pageRes.status === 401) {
+              void deleteIdbKey(IDB_BOOT_KEY);
+              setStatus('auth');
+              return;
+            }
+            if (!pageRes.ok) {
+              throw new Error(`Failed loading leads page (HTTP ${pageRes.status})`);
+            }
+            const pageData = (await pageRes.json()) as {
+              ok?: boolean;
+              leads?: Array<{ id?: string }>;
+              nextCursor?: string | null;
+            };
+            if (!pageData.ok) {
+              throw new Error('Failed loading leads page');
+            }
+            if (Array.isArray(pageData.leads)) {
+              for (const l of pageData.leads) {
+                if (l?.id) leadMap.set(l.id, l);
+              }
+            }
+            cursor = pageData.nextCursor || null;
+          }
         }
 
         for (const id of deleted) {
@@ -87,10 +272,28 @@ export default function CrmShell() {
         }
 
         if (cancelled) return;
-        setBoot({ ...data, leads: Array.from(leadMap.values()), nextCursor: null });
+        const assembledBoot: BootResponse = {
+          ...data,
+          leads: Array.from(leadMap.values()),
+          nextCursor: null,
+        };
+        if (data.syncedAt && data.syncKey) {
+          void writeIdbKey(IDB_BOOT_KEY, {
+            savedAt: new Date().toISOString(),
+            syncedAt: data.syncedAt,
+            syncKey: data.syncKey,
+            packBuiltAt: data.packBuiltAt || null,
+            boot: assembledBoot,
+          } satisfies CachedBootRecord);
+        }
+        setCachedBannerAt(null);
+        setBoot(assembledBoot);
         setStatus('ready');
-      } catch {
-        if (!cancelled) setStatus('auth');
+      } catch (e) {
+        if (!cancelled) {
+          setLoadError(e instanceof Error ? e.message : 'Network error while loading CRM data.');
+          setStatus('error');
+        }
       }
     })();
 
@@ -109,10 +312,12 @@ export default function CrmShell() {
       if (!active) return;
       unmount = mod.mountAmdariCrm(boot, {
         onNeedsSignIn: () => {
+          void deleteIdbKey(IDB_BOOT_KEY);
           setBoot(null);
           setStatus('auth');
         },
         onSignOut: () => {
+          void deleteIdbKey(IDB_BOOT_KEY);
           setBoot(null);
           setStatus('auth');
         },
@@ -136,6 +341,54 @@ export default function CrmShell() {
           <p style={{ margin: 0, color: '#A8BCC2', fontSize: '13.5px' }}>
             {loadingMsg}
           </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (status === 'error') {
+    return (
+      <div className="crm-auth">
+        <div className="crm-auth-card" style={{ textAlign: 'center' }}>
+          <div className="mark" style={{ margin: '0 auto 14px' }}>
+            A
+          </div>
+          <h1 style={{ fontSize: '22px', color: '#fff', margin: '0 0 8px' }}>
+            Could not load CRM data
+          </h1>
+          <p style={{ margin: '0 0 18px', color: '#FFB4AB', fontSize: '13.5px', lineHeight: 1.5 }}>
+            {loadError || 'Temporary database or network issue. Your session is still active.'}
+          </p>
+          <div style={{ display: 'flex', gap: '10px', justifyContent: 'center', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="crm-sso-btn"
+              style={{ width: 'auto', padding: '10px 20px', cursor: 'pointer', border: 0 }}
+              onClick={() => window.location.reload()}
+            >
+              Retry
+            </button>
+            {fallbackCache?.boot?.leads ? (
+              <button
+                type="button"
+                className="crm-sso-btn"
+                style={{
+                  width: 'auto',
+                  padding: '10px 18px',
+                  cursor: 'pointer',
+                  border: '1px solid rgba(255,255,255,0.25)',
+                  background: 'rgba(255,255,255,0.08)',
+                }}
+                onClick={() => {
+                  setCachedBannerAt(fallbackCache.savedAt);
+                  setBoot(fallbackCache.boot);
+                  setStatus('ready');
+                }}
+              >
+                Open cached snapshot ({new Date(fallbackCache.savedAt).toLocaleTimeString()})
+              </button>
+            ) : null}
+          </div>
         </div>
       </div>
     );
@@ -315,6 +568,60 @@ export default function CrmShell() {
       </div>
       <div id="bi" hidden />
       <div id="layer" />
+      {cachedBannerAt ? (
+        <div
+          style={{
+            position: 'fixed',
+            bottom: '14px',
+            right: '14px',
+            zIndex: 9999,
+            background: '#1E293B',
+            color: '#FDE68A',
+            border: '1px solid rgba(253, 230, 138, 0.35)',
+            borderRadius: '10px',
+            padding: '8px 12px',
+            fontSize: '12.5px',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '10px',
+            boxShadow: '0 8px 24px rgba(0,0,0,0.28)',
+          }}
+        >
+          <span>
+            Cached snapshot ({new Date(cachedBannerAt).toLocaleString()}) — live sync failed
+          </span>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            style={{
+              background: '#FDE68A',
+              color: '#0F172A',
+              border: 0,
+              borderRadius: '6px',
+              padding: '3px 9px',
+              fontWeight: 600,
+              cursor: 'pointer',
+            }}
+          >
+            Retry sync
+          </button>
+          <button
+            type="button"
+            aria-label="Dismiss cache notice"
+            onClick={() => setCachedBannerAt(null)}
+            style={{
+              background: 'transparent',
+              color: '#CBD5E1',
+              border: 0,
+              cursor: 'pointer',
+              fontSize: '14px',
+              lineHeight: 1,
+            }}
+          >
+            ×
+          </button>
+        </div>
+      ) : null}
       <div
         className="navscrim"
         onClick={() => document.body.classList.remove('navopen')}

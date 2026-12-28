@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { sanitizeLeadForUser } from '@/lib/ai-calls/client';
 import { getSignedInCrmSession } from '@/lib/auth/session';
-import { compactLead, loadCrmMeta, loadLeadsPage } from '@/lib/db/crm-store';
+import { compactLead, loadCrmConfigMeta, loadLeadsPage } from '@/lib/db/crm-store';
 
 export async function GET(req: NextRequest) {
   const session = await getSignedInCrmSession();
@@ -9,7 +9,7 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ ok: false, needsSignIn: true }, { status: 401 });
   }
 
-  const meta = await loadCrmMeta();
+  const meta = await loadCrmConfigMeta();
   const me =
     meta.users.find((u) => u.active && u.id === session.userId) ||
     meta.users.find((u) => u.active && u.commsMemberId === session.commsMemberId) ||

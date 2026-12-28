@@ -7,10 +7,11 @@ import {
 import {
   appendWebhookLog,
   findLeadByLookup,
-  loadCrmMeta,
+  loadCrmConfigMeta,
   loadClarityLeadsForDay,
   saveLead,
   saveSettings,
+  type CrmConfigMeta,
   type CrmLead,
   type CrmMetaSnapshot,
   type CrmSnapshot,
@@ -181,7 +182,7 @@ function parseInstCount(instLabel: string | undefined): number {
 
 export async function processZapierWebhook(
   rawPayload: Record<string, unknown>,
-  snapOrOpts?: CrmSnapshot | { meta: CrmMetaSnapshot; skipLookup?: boolean }
+  snapOrOpts?: CrmSnapshot | { meta: CrmConfigMeta | CrmMetaSnapshot; skipLookup?: boolean }
 ): Promise<{
   ok: boolean;
   event: string;
@@ -192,7 +193,7 @@ export async function processZapierWebhook(
   const providedMeta = snapOrOpts && 'meta' in snapOrOpts ? snapOrOpts.meta : undefined;
   const skipLookup = Boolean(snapOrOpts && 'skipLookup' in snapOrOpts && snapOrOpts.skipLookup);
 
-  const meta: CrmMetaSnapshot = fullSnap || providedMeta || (await loadCrmMeta());
+  const meta: CrmConfigMeta | CrmMetaSnapshot = fullSnap || providedMeta || (await loadCrmConfigMeta());
   const event = detectEventType(rawPayload);
   const now = new Date();
   const nowIso = now.toISOString();

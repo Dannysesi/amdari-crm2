@@ -6,12 +6,23 @@ import test from 'node:test';
 import {
   buildLeadPayload,
   canSeeRecordings,
+  isDispatchEnabled,
+  retryPendingDispatches,
   sanitizeLeadForUser,
   signPayload,
   verifySignedRequest,
 } from './client';
 import type { CrmLead, CrmSettings, CrmUser } from '@/lib/db/crm-store';
-import { buildPhoneLookupCandidates, findLeadByLookup } from '@/lib/db/crm-store';
+import {
+  buildPhoneLookupCandidates,
+  findLeadByLookup,
+  invalidateCrmServerCache,
+  loadCrmConfigMeta,
+  loadCrmWebhooks,
+  loadDeltaLeadsSince,
+  loadPendingDispatchLeads,
+  saveLead,
+} from '@/lib/db/crm-store';
 import { processZapierWebhook } from '@/lib/webhooks/zapier';
 
 test('HMAC signature matches docs/CRM_WEBHOOK.md test vector', () => {
@@ -260,6 +271,135 @@ test('Zapier webhook lookup, multi-instalment no re-onboarding, booking.canceled
     else process.env.CRM_LOCAL_DB_PATH = prevPath;
     if (prevDispatch === undefined) delete process.env.AI_CALLS_DISPATCH;
     else process.env.AI_CALLS_DISPATCH = prevDispatch;
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('isDispatchEnabled accepts truthy values and retryPendingDispatches skips full snapshot', async () => {
+  const prevBackend = process.env.STORAGE_BACKEND;
+  const prevPath = process.env.CRM_LOCAL_DB_PATH;
+  const prevDispatch = process.env.AI_CALLS_DISPATCH;
+  const prevUrl = process.env.AI_CALLS_API_URL;
+  const prevSecret = process.env.AI_CALLS_INBOUND_SECRET;
+
+  for (const v of ['on', 'true', '1', 'yes', 'TRUE']) {
+    process.env.AI_CALLS_DISPATCH = v;
+    assert.equal(isDispatchEnabled(), true, `expected ${v} to enable dispatch`);
+  }
+  for (const v of ['off', 'false', '0', '']) {
+    process.env.AI_CALLS_DISPATCH = v;
+    assert.equal(isDispatchEnabled(), false, `expected ${v} to disable dispatch`);
+  }
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'crm-retry-'));
+  const tmpDb = path.join(tmpDir, 'crm.json');
+  process.env.STORAGE_BACKEND = 'local';
+  process.env.CRM_LOCAL_DB_PATH = tmpDb;
+  process.env.AI_CALLS_DISPATCH = 'true';
+  process.env.AI_CALLS_API_URL = 'https://calls.example.test';
+  process.env.AI_CALLS_INBOUND_SECRET = 'test-inbound-secret';
+
+  try {
+    await fs.writeFile(
+      tmpDb,
+      JSON.stringify({ leads: [], users: [], campaigns: [], webhooks: [], settings: null }),
+      'utf8'
+    );
+
+    const makeLead = (id: string, status: 'pending' | 'sent'): CrmLead => ({
+      id,
+      first: id,
+      last: 'Lead',
+      email: `${id.toLowerCase()}@example.com`,
+      phone: '+442079460199',
+      src: 'Job Lab',
+      region: 'EU',
+      country: 'GB',
+      comment: '',
+      ba: '',
+      caller: '',
+      calendly: '',
+      attendance: '',
+      callStatus: '',
+      path: 'Data Science',
+      visa: '',
+      earn: '',
+      timeline: '',
+      intent: '',
+      pay: '',
+      createdD: '2026-12-28T10:00:00.000Z',
+      clarityD: null,
+      callD: null,
+      h: 0,
+      emailMin: 0,
+      opened: false,
+      clicked: false,
+      events: [],
+      cc: '',
+      ea: '',
+      tag: '',
+      promise: null,
+      paidD: null,
+      lastD: '2026-12-28T10:00:00.000Z',
+      wa: {},
+      aiDispatch: {
+        status,
+        eventId: `evt-${id}`,
+        event: 'lead.created',
+        tries: 1,
+        updatedAt: '2026-12-28T10:00:00.000Z',
+        payload:
+          status === 'pending'
+            ? { event: 'lead.created', event_id: `evt-${id}`, lead_id: id }
+            : undefined,
+      },
+    });
+
+    await saveLead(makeLead('L-PEND-1', 'pending'));
+    await saveLead(makeLead('L-SENT-1', 'sent'));
+
+    const pendingOnly = await loadPendingDispatchLeads();
+    assert.deepEqual(
+      pendingOnly.map((l) => l.id),
+      ['L-PEND-1']
+    );
+
+    const dispatchedUrls: string[] = [];
+    const mockFetch = (async (input: string | URL | Request) => {
+      dispatchedUrls.push(String(input));
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const summary = await retryPendingDispatches(undefined, mockFetch);
+    assert.deepEqual(summary, { checked: 1, sent: 1, failed: 0 });
+    assert.equal(dispatchedUrls.length, 1);
+    assert.equal(dispatchedUrls[0], 'https://calls.example.test/v1/webhooks/crm');
+
+    const remainingPending = await loadPendingDispatchLeads();
+    assert.equal(remainingPending.length, 0);
+
+    const configMeta = await loadCrmConfigMeta();
+    assert.equal(configMeta.backend, 'local');
+    assert.equal('webhooks' in configMeta, false);
+    const webhooks = await loadCrmWebhooks();
+    assert.equal(webhooks.length >= 1, true);
+    const deltas = await loadDeltaLeadsSince('2020-01-01T00:00:00.000Z');
+    assert.equal(deltas.length, 2);
+    invalidateCrmServerCache('all');
+  } finally {
+    if (prevBackend === undefined) delete process.env.STORAGE_BACKEND;
+    else process.env.STORAGE_BACKEND = prevBackend;
+    if (prevPath === undefined) delete process.env.CRM_LOCAL_DB_PATH;
+    else process.env.CRM_LOCAL_DB_PATH = prevPath;
+    if (prevDispatch === undefined) delete process.env.AI_CALLS_DISPATCH;
+    else process.env.AI_CALLS_DISPATCH = prevDispatch;
+    if (prevUrl === undefined) delete process.env.AI_CALLS_API_URL;
+    else process.env.AI_CALLS_API_URL = prevUrl;
+    if (prevSecret === undefined) delete process.env.AI_CALLS_INBOUND_SECRET;
+    else process.env.AI_CALLS_INBOUND_SECRET = prevSecret;
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });

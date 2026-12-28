@@ -473,6 +473,61 @@ async function mutateLocalDb(fn: (db: LocalDbShape) => void): Promise<void> {
   });
 }
 
+const CONFIG_CACHE_TTL_MS = 60_000;
+const WEBHOOKS_CACHE_TTL_MS = 15_000;
+const PACK_META_CACHE_TTL_MS = 30_000;
+const COUNT_CACHE_TTL_MS = 60_000;
+
+interface CrmServerCache {
+  configMeta: { data: Omit<CrmMetaSnapshot, 'webhooks'>; expiresAt: number } | null;
+  configPromise: Promise<Omit<CrmMetaSnapshot, 'webhooks'>> | null;
+  webhooks: { data: CrmWebhookLog[]; expiresAt: number } | null;
+  webhooksPromise: Promise<CrmWebhookLog[]> | null;
+  packMeta: { data: LeadPackMeta | null; expiresAt: number } | null;
+  packMetaPromise: Promise<LeadPackMeta | null> | null;
+  packs: Map<string, { builtAt: string; leads: CrmLead[] }>;
+  leadCount: { count: number; expiresAt: number } | null;
+}
+
+function getServerCache(): CrmServerCache {
+  const g = globalThis as typeof globalThis & { __amdariCrmServerCache?: CrmServerCache };
+  if (!g.__amdariCrmServerCache) {
+    g.__amdariCrmServerCache = {
+      configMeta: null,
+      configPromise: null,
+      webhooks: null,
+      webhooksPromise: null,
+      packMeta: null,
+      packMetaPromise: null,
+      packs: new Map(),
+      leadCount: null,
+    };
+  }
+  return g.__amdariCrmServerCache;
+}
+
+export function invalidateCrmServerCache(
+  scope: 'all' | 'config' | 'webhooks' | 'packs' | 'count' = 'all'
+): void {
+  const c = getServerCache();
+  if (scope === 'all' || scope === 'config') {
+    c.configMeta = null;
+    c.configPromise = null;
+  }
+  if (scope === 'all' || scope === 'webhooks') {
+    c.webhooks = null;
+    c.webhooksPromise = null;
+  }
+  if (scope === 'all' || scope === 'packs') {
+    c.packMeta = null;
+    c.packMetaPromise = null;
+    if (scope === 'all') c.packs.clear();
+  }
+  if (scope === 'all' || scope === 'count') {
+    c.leadCount = null;
+  }
+}
+
 export async function saveLead(lead: CrmLead): Promise<void> {
   const withTs: CrmLead = { ...lead, updatedAt: new Date().toISOString() };
   if (!isFirebaseConfigured()) {
@@ -484,6 +539,7 @@ export async function saveLead(lead: CrmLead): Promise<void> {
     return;
   }
   await getAdminFirestore().collection('crm_leads').doc(withTs.id).set(stripUndefined(withTs));
+  invalidateCrmServerCache('count');
 }
 
 export async function deleteLead(leadId: string): Promise<void> {
@@ -500,6 +556,8 @@ export async function deleteLead(leadId: string): Promise<void> {
     .doc('meta')
     .set({ deletedIds: FieldValue.arrayUnion(leadId) }, { merge: true })
     .catch(() => undefined);
+  invalidateCrmServerCache('packs');
+  invalidateCrmServerCache('count');
 }
 
 export async function saveLeadsBatch(leads: CrmLead[], stampUpdatedAt = true): Promise<void> {
@@ -525,6 +583,7 @@ export async function saveLeadsBatch(leads: CrmLead[], stampUpdatedAt = true): P
     }
     await batch.commit();
   }
+  invalidateCrmServerCache('count');
 }
 
 export async function saveUser(user: CrmUser): Promise<void> {
@@ -537,6 +596,7 @@ export async function saveUser(user: CrmUser): Promise<void> {
     return;
   }
   await getAdminFirestore().collection('crm_users').doc(user.id).set(stripUndefined(user));
+  invalidateCrmServerCache('config');
 }
 
 export async function deleteUser(userId: string): Promise<void> {
@@ -547,6 +607,7 @@ export async function deleteUser(userId: string): Promise<void> {
     return;
   }
   await getAdminFirestore().collection('crm_users').doc(userId).delete();
+  invalidateCrmServerCache('config');
 }
 
 export async function saveCampaign(camp: CrmCampaign): Promise<void> {
@@ -559,6 +620,7 @@ export async function saveCampaign(camp: CrmCampaign): Promise<void> {
     return;
   }
   await getAdminFirestore().collection('crm_campaigns').doc(camp.id).set(stripUndefined(camp));
+  invalidateCrmServerCache('config');
 }
 
 export async function saveSettings(settings: CrmSettings): Promise<void> {
@@ -569,6 +631,7 @@ export async function saveSettings(settings: CrmSettings): Promise<void> {
     return;
   }
   await getAdminFirestore().collection('crm_settings').doc('main').set(stripUndefined(settings));
+  invalidateCrmServerCache('config');
 }
 
 export async function appendWebhookLog(log: CrmWebhookLog): Promise<void> {
@@ -580,6 +643,7 @@ export async function appendWebhookLog(log: CrmWebhookLog): Promise<void> {
     return;
   }
   await getAdminFirestore().collection('crm_webhooks').doc(log.id).set(stripUndefined(log));
+  invalidateCrmServerCache('webhooks');
 }
 
 /**
@@ -597,45 +661,116 @@ export function compactLead(lead: CrmLead): Record<string, unknown> {
 }
 
 export type CrmMetaSnapshot = Omit<CrmSnapshot, 'leads'>;
+export type CrmConfigMeta = Omit<CrmMetaSnapshot, 'webhooks'>;
+
+export async function loadCrmConfigMeta(): Promise<CrmConfigMeta> {
+  if (!isFirebaseConfigured()) {
+    const local = await readLocalDb();
+    return {
+      backend: 'local',
+      users: local.users,
+      campaigns: local.campaigns,
+      settings: local.settings,
+    };
+  }
+
+  const cache = getServerCache();
+  const now = Date.now();
+  if (cache.configMeta && now < cache.configMeta.expiresAt) {
+    return cache.configMeta.data;
+  }
+  if (cache.configPromise) {
+    return cache.configPromise;
+  }
+
+  const promise = (async (): Promise<CrmConfigMeta> => {
+    const db = getAdminFirestore();
+    const [usersSnap, campSnap, settingsSnap] = await Promise.all([
+      db.collection('crm_users').get(),
+      db.collection('crm_campaigns').get(),
+      db.collection('crm_settings').doc('main').get(),
+    ]);
+
+    let users = usersSnap.docs.map((d) => d.data() as CrmUser);
+    let campaigns = campSnap.docs.map((d) => d.data() as CrmCampaign);
+    let settings = settingsSnap.exists
+      ? { ...DEFAULT_SETTINGS, ...(settingsSnap.data() as Partial<CrmSettings>) }
+      : structuredClone(DEFAULT_SETTINGS);
+
+    if (users.length === 0 || campaigns.length === 0 || !settingsSnap.exists) {
+      const batch = db.batch();
+      if (users.length === 0) {
+        users = structuredClone(DEFAULT_USERS);
+        for (const u of users) {
+          batch.set(db.collection('crm_users').doc(u.id), stripUndefined(u));
+        }
+      }
+      if (campaigns.length === 0) {
+        campaigns = structuredClone(DEFAULT_CAMPAIGNS);
+        for (const c of campaigns) {
+          batch.set(db.collection('crm_campaigns').doc(c.id), stripUndefined(c));
+        }
+      }
+      if (!settingsSnap.exists) {
+        batch.set(db.collection('crm_settings').doc('main'), stripUndefined(settings));
+      }
+      await batch.commit();
+    }
+
+    const result: CrmConfigMeta = {
+      backend: 'firestore',
+      users,
+      campaigns,
+      settings,
+    };
+    cache.configMeta = { data: result, expiresAt: Date.now() + CONFIG_CACHE_TTL_MS };
+    return result;
+  })();
+
+  cache.configPromise = promise;
+  try {
+    return await promise;
+  } finally {
+    if (cache.configPromise === promise) cache.configPromise = null;
+  }
+}
+
+export async function loadCrmWebhooks(): Promise<CrmWebhookLog[]> {
+  if (!isFirebaseConfigured()) {
+    const local = await readLocalDb();
+    return local.webhooks;
+  }
+
+  const cache = getServerCache();
+  if (cache.webhooks && Date.now() < cache.webhooks.expiresAt) {
+    return cache.webhooks.data;
+  }
+  if (cache.webhooksPromise) {
+    return cache.webhooksPromise;
+  }
+
+  const promise = (async (): Promise<CrmWebhookLog[]> => {
+    const snap = await getAdminFirestore()
+      .collection('crm_webhooks')
+      .orderBy('d', 'desc')
+      .limit(250)
+      .get();
+    const list = snap.docs.map((d) => d.data() as CrmWebhookLog);
+    cache.webhooks = { data: list, expiresAt: Date.now() + WEBHOOKS_CACHE_TTL_MS };
+    return list;
+  })();
+
+  cache.webhooksPromise = promise;
+  try {
+    return await promise;
+  } finally {
+    if (cache.webhooksPromise === promise) cache.webhooksPromise = null;
+  }
+}
 
 export async function loadCrmMeta(): Promise<CrmMetaSnapshot> {
-  if (!isFirebaseConfigured()) {
-    const full = await loadCrmSnapshot();
-    return {
-      backend: full.backend,
-      users: full.users,
-      webhooks: full.webhooks,
-      campaigns: full.campaigns,
-      settings: full.settings,
-    };
-  }
-
-  const db = getAdminFirestore();
-  const [usersSnap, webhooksSnap, campSnap, settingsSnap] = await Promise.all([
-    db.collection('crm_users').get(),
-    db.collection('crm_webhooks').orderBy('d', 'desc').limit(250).get(),
-    db.collection('crm_campaigns').get(),
-    db.collection('crm_settings').doc('main').get(),
-  ]);
-
-  if (usersSnap.empty || campSnap.empty || !settingsSnap.exists) {
-    const seeded = await loadCrmSnapshot();
-    return {
-      backend: seeded.backend,
-      users: seeded.users,
-      webhooks: seeded.webhooks,
-      campaigns: seeded.campaigns,
-      settings: seeded.settings,
-    };
-  }
-
-  return {
-    backend: 'firestore',
-    users: usersSnap.docs.map((d) => d.data() as CrmUser),
-    webhooks: webhooksSnap.docs.map((d) => d.data() as CrmWebhookLog),
-    campaigns: campSnap.docs.map((d) => d.data() as CrmCampaign),
-    settings: { ...DEFAULT_SETTINGS, ...(settingsSnap.data() as Partial<CrmSettings>) },
-  };
+  const [config, webhooks] = await Promise.all([loadCrmConfigMeta(), loadCrmWebhooks()]);
+  return { ...config, webhooks };
 }
 
 export async function loadLeadById(leadId: string): Promise<CrmLead | null> {
@@ -653,8 +788,14 @@ export async function countLeads(): Promise<number> {
     const db = await readLocalDb();
     return db.leads.length;
   }
+  const cache = getServerCache();
+  if (cache.leadCount && Date.now() < cache.leadCount.expiresAt) {
+    return cache.leadCount.count;
+  }
   const agg = await getAdminFirestore().collection('crm_leads').count().get();
-  return agg.data().count;
+  const count = agg.data().count;
+  cache.leadCount = { count, expiresAt: Date.now() + COUNT_CACHE_TTL_MS };
+  return count;
 }
 
 export function buildPhoneLookupCandidates(rawPhone: string): string[] {
@@ -753,7 +894,29 @@ export interface LeadPackMeta {
   deletedIds?: string[];
 }
 
-const packMemoryCache = new Map<string, { builtAt: string; leads: CrmLead[] }>();
+async function loadPackMeta(): Promise<LeadPackMeta | null> {
+  const cache = getServerCache();
+  if (cache.packMeta && Date.now() < cache.packMeta.expiresAt) {
+    return cache.packMeta.data;
+  }
+  if (cache.packMetaPromise) {
+    return cache.packMetaPromise;
+  }
+
+  const promise = (async (): Promise<LeadPackMeta | null> => {
+    const metaSnap = await getAdminFirestore().collection('crm_packs').doc('meta').get();
+    const meta = metaSnap.exists ? (metaSnap.data() as LeadPackMeta) : null;
+    cache.packMeta = { data: meta, expiresAt: Date.now() + PACK_META_CACHE_TTL_MS };
+    return meta;
+  })();
+
+  cache.packMetaPromise = promise;
+  try {
+    return await promise;
+  } finally {
+    if (cache.packMetaPromise === promise) cache.packMetaPromise = null;
+  }
+}
 
 export async function rebuildLeadPacks(leads: CrmLead[], builtAt?: string): Promise<LeadPackMeta> {
   const ts = builtAt || new Date().toISOString();
@@ -781,13 +944,49 @@ export async function rebuildLeadPacks(leads: CrmLead[], builtAt?: string): Prom
     });
   }
   await db.collection('crm_packs').doc('meta').set(meta);
+  const cache = getServerCache();
+  cache.packs.clear();
+  cache.packMeta = { data: meta, expiresAt: Date.now() + PACK_META_CACHE_TTL_MS };
   return meta;
+}
+
+export async function loadPendingDispatchLeads(): Promise<CrmLead[]> {
+  if (!isFirebaseConfigured()) {
+    const db = await readLocalDb();
+    return db.leads.filter((l) => l.aiDispatch?.status === 'pending' && Boolean(l.aiDispatch.payload));
+  }
+  const snap = await getAdminFirestore()
+    .collection('crm_leads')
+    .where('aiDispatch.status', '==', 'pending')
+    .get();
+  return snap.docs.map((d) => d.data() as CrmLead);
+}
+
+export async function loadDeltaLeadsSince(builtAt: string): Promise<CrmLead[]> {
+  if (!isFirebaseConfigured()) {
+    const db = await readLocalDb();
+    return db.leads.filter((l) => l.updatedAt && l.updatedAt > builtAt);
+  }
+  const snap = await getAdminFirestore()
+    .collection('crm_leads')
+    .where('updatedAt', '>', builtAt)
+    .get();
+  return snap.docs.map((d) => d.data() as CrmLead);
 }
 
 export async function loadLeadsPage(
   limit: number,
-  afterId?: string
-): Promise<{ leads: CrmLead[]; nextCursor: string | null; deletedIds?: string[] }> {
+  afterId?: string,
+  knownBuiltAt?: string,
+  knownSyncedAt?: string
+): Promise<{
+  leads: CrmLead[];
+  nextCursor: string | null;
+  deletedIds?: string[];
+  packBuiltAt?: string | null;
+  deltaOnly?: boolean;
+  incrementalDelta?: boolean;
+}> {
   const safeLimit = Math.max(100, Math.min(4000, Math.floor(limit) || 2000));
   if (!isFirebaseConfigured()) {
     const db = await readLocalDb();
@@ -798,65 +997,83 @@ export async function loadLeadsPage(
     return {
       leads: slice,
       nextCursor: hasMore && slice.length ? slice[slice.length - 1].id : null,
+      packBuiltAt: null,
+      deltaOnly: false,
+      incrementalDelta: false,
     };
   }
 
   const db = getAdminFirestore();
+  const cache = getServerCache();
 
-  // Fast pack + delta path: ~25 Firestore reads instead of 17,500+ reads per CRM load
+  // Fast pack + delta path: ~25 Firestore reads cold, or cached server meta + minimal delta when client cache is current
   if (!afterId || afterId.startsWith('pack:') || afterId.startsWith('delta:')) {
     if (afterId?.startsWith('delta:')) {
       const builtAt = afterId.slice('delta:'.length);
-      const deltaSnap = await db.collection('crm_leads').where('updatedAt', '>', builtAt).get();
+      const leads = await loadDeltaLeadsSince(builtAt);
       return {
-        leads: deltaSnap.docs.map((d) => d.data() as CrmLead),
+        leads,
         nextCursor: null,
       };
     }
 
-    const metaSnap = await db.collection('crm_packs').doc('meta').get();
-    if (metaSnap.exists) {
-      const meta = metaSnap.data() as LeadPackMeta;
-      if (meta.totalPacks > 0) {
-        const startPack = afterId?.startsWith('pack:') ? Number(afterId.slice('pack:'.length)) || 0 : 0;
-        const packsPerPage = 3; // 3 * 800 = 2,400 leads (~1.9 MB wire JSON)
-        const endPack = Math.min(meta.totalPacks, startPack + packsPerPage);
-        const leads: CrmLead[] = [];
-        const toFetch: number[] = [];
-
-        for (let idx = startPack; idx < endPack; idx++) {
-          const docId = `p${String(idx).padStart(3, '0')}`;
-          const cached = packMemoryCache.get(docId);
-          if (cached && cached.builtAt === meta.builtAt) {
-            leads.push(...cached.leads);
-          } else {
-            toFetch.push(idx);
-          }
-        }
-
-        if (toFetch.length > 0) {
-          const packDocs = await Promise.all(
-            toFetch.map((idx) =>
-              db.collection('crm_packs').doc(`p${String(idx).padStart(3, '0')}`).get()
-            )
-          );
-          for (const doc of packDocs) {
-            const jsonStr = doc.exists ? (doc.data()?.json as string | undefined) : undefined;
-            if (jsonStr) {
-              const parsed = JSON.parse(jsonStr) as CrmLead[];
-              packMemoryCache.set(doc.id, { builtAt: meta.builtAt, leads: parsed });
-              leads.push(...parsed);
-            }
-          }
-        }
-        const nextCursor =
-          endPack < meta.totalPacks ? `pack:${endPack}` : `delta:${meta.builtAt}`;
+    const meta = await loadPackMeta();
+    if (meta && meta.totalPacks > 0) {
+      if (!afterId && knownBuiltAt && knownBuiltAt === meta.builtAt) {
+        const useIncremental = Boolean(knownSyncedAt && knownSyncedAt > meta.builtAt);
+        const sinceIso = useIncremental && knownSyncedAt ? knownSyncedAt : meta.builtAt;
+        const deltaLeads = await loadDeltaLeadsSince(sinceIso);
         return {
-          leads,
-          nextCursor,
-          deletedIds: !afterId ? meta.deletedIds || [] : undefined,
+          leads: deltaLeads,
+          nextCursor: null,
+          deletedIds: meta.deletedIds || [],
+          packBuiltAt: meta.builtAt,
+          deltaOnly: true,
+          incrementalDelta: useIncremental,
         };
       }
+
+      const startPack = afterId?.startsWith('pack:') ? Number(afterId.slice('pack:'.length)) || 0 : 0;
+      const packsPerPage = 3; // 3 * 800 = 2,400 leads (~1.9 MB wire JSON)
+      const endPack = Math.min(meta.totalPacks, startPack + packsPerPage);
+      const leads: CrmLead[] = [];
+      const toFetch: number[] = [];
+
+      for (let idx = startPack; idx < endPack; idx++) {
+        const docId = `p${String(idx).padStart(3, '0')}`;
+        const cached = cache.packs.get(docId);
+        if (cached && cached.builtAt === meta.builtAt) {
+          leads.push(...cached.leads);
+        } else {
+          toFetch.push(idx);
+        }
+      }
+
+      if (toFetch.length > 0) {
+        const packDocs = await Promise.all(
+          toFetch.map((idx) =>
+            db.collection('crm_packs').doc(`p${String(idx).padStart(3, '0')}`).get()
+          )
+        );
+        for (const doc of packDocs) {
+          const jsonStr = doc.exists ? (doc.data()?.json as string | undefined) : undefined;
+          if (jsonStr) {
+            const parsed = JSON.parse(jsonStr) as CrmLead[];
+            cache.packs.set(doc.id, { builtAt: meta.builtAt, leads: parsed });
+            leads.push(...parsed);
+          }
+        }
+      }
+      const nextCursor =
+        endPack < meta.totalPacks ? `pack:${endPack}` : `delta:${meta.builtAt}`;
+      return {
+        leads,
+        nextCursor,
+        deletedIds: !afterId ? meta.deletedIds || [] : undefined,
+        packBuiltAt: !afterId ? meta.builtAt : undefined,
+        deltaOnly: false,
+        incrementalDelta: false,
+      };
     }
   }
 
@@ -867,5 +1084,5 @@ export async function loadLeadsPage(
   const snap = await q.get();
   const leads = snap.docs.map((d) => d.data() as CrmLead);
   const nextCursor = snap.docs.length === safeLimit ? snap.docs[snap.docs.length - 1].id : null;
-  return { leads, nextCursor };
+  return { leads, nextCursor, packBuiltAt: null, deltaOnly: false, incrementalDelta: false };
 }

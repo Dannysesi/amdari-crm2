@@ -11,7 +11,7 @@ import {
   appendWebhookLog,
   deleteLead,
   deleteUser,
-  loadCrmMeta,
+  loadCrmConfigMeta,
   loadCrmSnapshot,
   loadLeadById,
   saveCampaign,
@@ -35,7 +35,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ ok: false, needsSignIn: true }, { status: 401 });
   }
 
-  const meta = await loadCrmMeta();
+  const meta = await loadCrmConfigMeta();
   const me =
     meta.users.find((u) => u.active && u.id === session.userId) ||
     meta.users.find((u) => u.active && u.commsMemberId === session.commsMemberId);
@@ -135,8 +135,7 @@ export async function POST(req: NextRequest) {
       if (!isAdmin && !me.bi) {
         return NextResponse.json({ ok: false, error: 'Only admins and BI can trigger test leads.' }, { status: 403 });
       }
-      const snap = await loadCrmSnapshot();
-      const res = await processZapierWebhook(payload, snap);
+      const res = await processZapierWebhook(payload);
       return NextResponse.json(res);
     }
 
