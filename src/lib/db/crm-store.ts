@@ -164,6 +164,10 @@ export interface CrmLead {
   told?: number;
   h: number;
   emailMin: number;
+  emailedAt?: string | null;
+  emailedBy?: string;
+  welcomeEmailSentAt?: string | null;
+  welcomeEmailId?: string;
   opened: boolean;
   clicked: boolean;
   events: CrmLeadEvent[];

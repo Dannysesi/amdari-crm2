@@ -4,6 +4,7 @@ import {
   dispatchLeadEvent,
   isDispatchEnabled,
 } from '@/lib/ai-calls/client';
+import { sendWelcomeEmailForLead } from '@/lib/mail/mailgun';
 import {
   appendWebhookLog,
   findLeadByLookup,
@@ -178,6 +179,62 @@ function round2(n: number): number {
 function parseInstCount(instLabel: string | undefined): number {
   const m = String(instLabel || '').match(/(\d+)/);
   return m ? Number(m[1]) || 0 : 0;
+}
+
+export async function maybeSendWelcomeEmail(
+  lead: CrmLead,
+  nowIso: string,
+  fetcher?: typeof fetch
+): Promise<{ sent: boolean; skipped?: boolean; error?: string }> {
+  const res = await sendWelcomeEmailForLead(lead, fetcher);
+  if (res.skipped) return { sent: false, skipped: true };
+
+  if (res.ok) {
+    lead.emailedAt = nowIso;
+    lead.emailedBy = 'Mailgun';
+    lead.welcomeEmailSentAt = nowIso;
+    if (res.id) lead.welcomeEmailId = res.id;
+    lead.lastD = nowIso;
+    lead.events.push({
+      d: nowIso,
+      who: 'Mailgun → Lead',
+      txt: `Welcome email sent via Mailgun (${lead.region})`,
+      cls: 'g',
+    });
+    await appendWebhookLog({
+      id: 'WH-' + crypto.randomUUID().replace(/-/g, '').slice(0, 12),
+      d: nowIso,
+      way: 'CRM → Email',
+      name: 'email.welcome',
+      leadId: lead.id,
+      leadName: `${lead.first} ${lead.last}`.trim(),
+      source: lead.src,
+      result: 'created',
+      res: `Sent welcome email (${lead.region})`,
+    });
+    return { sent: true };
+  }
+
+  lead.events.push({
+    d: nowIso,
+    who: 'Mailgun',
+    txt: `Welcome email failed: ${res.error || 'Unknown error'}`,
+    cls: 'x',
+  });
+  await appendWebhookLog({
+    id: 'WH-' + crypto.randomUUID().replace(/-/g, '').slice(0, 12),
+    d: nowIso,
+    way: 'CRM → Email',
+    name: 'email.welcome',
+    leadId: lead.id,
+    leadName: `${lead.first} ${lead.last}`.trim(),
+    source: lead.src,
+    result: 'failed',
+    error: res.error || 'Mailgun error',
+    res: res.error || 'Mailgun error',
+    bad: true,
+  });
+  return { sent: false, error: res.error };
 }
 
 export async function processZapierWebhook(
@@ -714,6 +771,10 @@ export async function processZapierWebhook(
       txt: `Filled in a repeat form (${src}). Matched and merged onto ${lead.id}`,
     });
 
+    if (src !== 'Clarity Calendly' && !lead.clarityD && !lead.welcomeEmailSentAt) {
+      await maybeSendWelcomeEmail(lead, nowIso);
+    }
+
     await saveLead(lead);
     await appendWebhookLog({
       id: hookId,
@@ -809,7 +870,7 @@ export async function processZapierWebhook(
     held: heldUntil,
     told: 1,
     h: Math.floor(Math.random() * 1e6),
-    emailMin: 3,
+    emailMin: 0,
     opened: false,
     clicked: false,
     events: [
@@ -849,7 +910,7 @@ export async function processZapierWebhook(
 
   const firstEventId = `${newLead.id}:first`;
   let dispatchBody: Record<string, unknown> | null = null;
-  if (!isFreeWeek) {
+  if (!isFreeWeek && !isCalendly) {
     if (isDispatchEnabled()) {
       dispatchBody = {
         event: 'lead.created',
@@ -874,6 +935,19 @@ export async function processZapierWebhook(
         updatedAt: nowIso,
       };
     }
+  } else if (isCalendly) {
+    newLead.aiDispatch = {
+      status: 'skipped',
+      eventId: firstEventId,
+      event: 'lead.created',
+      tries: 0,
+      updatedAt: nowIso,
+      lastError: 'Clarity Calendly already booked',
+    };
+  }
+
+  if (!isCalendly) {
+    await maybeSendWelcomeEmail(newLead, nowIso);
   }
 
   await saveLead(newLead);

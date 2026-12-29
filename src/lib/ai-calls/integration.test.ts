@@ -24,6 +24,11 @@ import {
   saveLead,
 } from '@/lib/db/crm-store';
 import { processZapierWebhook } from '@/lib/webhooks/zapier';
+import {
+  buildWelcomeEmail,
+  CLARITY_CALENDLY_LINKS,
+  sendWelcomeEmailForLead,
+} from '@/lib/mail/mailgun';
 
 test('HMAC signature matches docs/CRM_WEBHOOK.md test vector', () => {
   const sig = signPayload('test-secret', '1700000000', '{"event":"ping"}');
@@ -401,5 +406,128 @@ test('isDispatchEnabled accepts truthy values and retryPendingDispatches skips f
     if (prevSecret === undefined) delete process.env.AI_CALLS_INBOUND_SECRET;
     else process.env.AI_CALLS_INBOUND_SECRET = prevSecret;
     await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Mailgun welcome email builds EU/NA booking links and skips Clarity Calendly', async () => {
+  const euBuilt = buildWelcomeEmail({ first: 'Tolu', region: 'EU' });
+  assert.equal(euBuilt.bookingLink, CLARITY_CALENDLY_LINKS.EU);
+  assert.equal(euBuilt.text.includes('Hi Tolu,'), true);
+  assert.equal(euBuilt.text.includes(CLARITY_CALENDLY_LINKS.EU), true);
+  assert.equal(euBuilt.html.includes(CLARITY_CALENDLY_LINKS.EU), true);
+
+  const naBuilt = buildWelcomeEmail({ first: 'Sam', region: 'NA' });
+  assert.equal(naBuilt.bookingLink, CLARITY_CALENDLY_LINKS.NA);
+  assert.equal(naBuilt.text.includes(CLARITY_CALENDLY_LINKS.NA), true);
+
+  const prevKey = process.env.MAILGUN_API_KEY;
+  const prevDomain = process.env.MAILGUN_DOMAIN;
+  const prevBase = process.env.MAILGUN_API_BASE;
+  const prevEnabled = process.env.MAILGUN_WELCOME_ENABLED;
+  process.env.MAILGUN_API_KEY = 'key-test-123';
+  process.env.MAILGUN_DOMAIN = 'mg.amdari.test';
+  process.env.MAILGUN_API_BASE = 'https://api.eu.mailgun.net/v3';
+  process.env.MAILGUN_WELCOME_ENABLED = 'true';
+
+  try {
+    const sentCalls: Array<{ url: string; body: FormData | null }> = [];
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      sentCalls.push({ url: String(input), body: (init?.body as FormData) || null });
+      return new Response(JSON.stringify({ id: '<msg-1@mg.amdari.test>' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    // Clarity Calendly is skipped
+    const skippedCal = await sendWelcomeEmailForLead(
+      { first: 'Booker', email: 'booker@example.com', region: 'EU', src: 'Clarity Calendly' },
+      mockFetch
+    );
+    assert.equal(skippedCal.skipped, true);
+    assert.equal(sentCalls.length, 0);
+
+    // Clarity Calendly lead created via Zapier skips both welcome email AND AI call even with AI_CALLS_DISPATCH=true
+    const tmpCalDir = await fs.mkdtemp(path.join(os.tmpdir(), 'crm-calendly-skip-'));
+    const tmpCalDb = path.join(tmpCalDir, 'crm.json');
+    const prevBackend = process.env.STORAGE_BACKEND;
+    const prevDbPath = process.env.CRM_LOCAL_DB_PATH;
+    const prevDisp = process.env.AI_CALLS_DISPATCH;
+    process.env.STORAGE_BACKEND = 'local';
+    process.env.CRM_LOCAL_DB_PATH = tmpCalDb;
+    process.env.AI_CALLS_DISPATCH = 'true';
+    try {
+      await fs.writeFile(
+        tmpCalDb,
+        JSON.stringify({ leads: [], users: [], campaigns: [], webhooks: [], settings: null }),
+        'utf8'
+      );
+      const calRes = await processZapierWebhook({
+        event: 'form.submitted',
+        firstName: 'Cal',
+        lastName: 'Booker',
+        email: 'cal.booker@example.com',
+        phone: '+447700900555',
+        source: 'Clarity Calendly',
+        region: 'EU',
+        consent: true,
+        clarityDate: '2026-12-30T19:00:00.000Z',
+      });
+      assert.equal(calRes.action, 'created');
+      assert.equal(calRes.lead.aiDispatch?.status, 'skipped');
+      assert.equal(calRes.lead.welcomeEmailSentAt, undefined);
+    } finally {
+      if (prevBackend === undefined) delete process.env.STORAGE_BACKEND;
+      else process.env.STORAGE_BACKEND = prevBackend;
+      if (prevDbPath === undefined) delete process.env.CRM_LOCAL_DB_PATH;
+      else process.env.CRM_LOCAL_DB_PATH = prevDbPath;
+      if (prevDisp === undefined) delete process.env.AI_CALLS_DISPATCH;
+      else process.env.AI_CALLS_DISPATCH = prevDisp;
+      await fs.rm(tmpCalDir, { recursive: true, force: true });
+    }
+
+    // Job Lab EU receives EU link via EU Mailgun base
+    const jobLabRes = await sendWelcomeEmailForLead(
+      { first: 'Tolu', email: 'tolu@example.com', region: 'EU', src: 'Job Lab' },
+      mockFetch
+    );
+    assert.equal(jobLabRes.ok, true);
+    assert.equal(jobLabRes.id, '<msg-1@mg.amdari.test>');
+    assert.equal(sentCalls.length, 1);
+    assert.equal(sentCalls[0].url, 'https://api.eu.mailgun.net/v3/mg.amdari.test/messages');
+    assert.equal(sentCalls[0].body?.get('to'), 'tolu@example.com');
+    assert.equal(String(sentCalls[0].body?.get('text') || '').includes(CLARITY_CALENDLY_LINKS.EU), true);
+
+    // Tech Career NA receives NA link
+    const techRes = await sendWelcomeEmailForLead(
+      { first: 'Sam', email: 'sam@example.com', region: 'NA', src: 'Tech Career' },
+      mockFetch
+    );
+    assert.equal(techRes.ok, true);
+    assert.equal(sentCalls.length, 2);
+    assert.equal(String(sentCalls[1].body?.get('text') || '').includes(CLARITY_CALENDLY_LINKS.NA), true);
+
+    // Duplicate guard when already sent
+    const dupRes = await sendWelcomeEmailForLead(
+      {
+        first: 'Tolu',
+        email: 'tolu@example.com',
+        region: 'EU',
+        src: 'Job Lab',
+        welcomeEmailSentAt: '2026-12-29T15:00:00.000Z',
+      },
+      mockFetch
+    );
+    assert.equal(dupRes.skipped, true);
+    assert.equal(sentCalls.length, 2);
+  } finally {
+    if (prevKey === undefined) delete process.env.MAILGUN_API_KEY;
+    else process.env.MAILGUN_API_KEY = prevKey;
+    if (prevDomain === undefined) delete process.env.MAILGUN_DOMAIN;
+    else process.env.MAILGUN_DOMAIN = prevDomain;
+    if (prevBase === undefined) delete process.env.MAILGUN_API_BASE;
+    else process.env.MAILGUN_API_BASE = prevBase;
+    if (prevEnabled === undefined) delete process.env.MAILGUN_WELCOME_ENABLED;
+    else process.env.MAILGUN_WELCOME_ENABLED = prevEnabled;
   }
 });
