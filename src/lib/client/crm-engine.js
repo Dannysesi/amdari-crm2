@@ -333,13 +333,13 @@ const NAV={
  alex:[['over','My day','home'],['sess','Clarity bookings','video'],['leads','Leads','users'],['cal','Calendar','cal']],
  cm:[['comm','WhatsApp list','chat'],['leads','Leads','users']],
  ps:[['enr','Enrolled','grad']],
- fin:[['enr','Enrolled','grad'],['bal','Outstanding balances','clock']],bi:[]};
+ fin:[['enr','Enrolled','grad'],['bal','Outstanding balances','clock']],bi:[['over','Overview','home']]};
 NAV.cx=NAV.admin;
 let PAGE='over',PARAM={};
 function go(p,prm){PAGE=p;PARAM=prm||{};closeD();render();window.scrollTo(0,0)}
 function setMe(id){ME=U.find(u=>u.id===id);PARAM={};closeD();if(ME.role==='bi'){PAGE='over';openBI();return}PAGE=NAV[ME.role][0][0];closeBI()}
 function render(){GEN++;
- const nav=NAV[ME.role].concat(ME.caller&&ME.role==='ba'?[['sess','Calendly bookings','video']]:[]);if(!nav.some(n=>n[0]===PAGE)&&!(PAGE==='person'&&(ME.role==='admin'||ME.role==='cx')))PAGE=nav[0][0];
+ const nav=NAV[ME.role].concat(ME.caller&&ME.role==='ba'?[['sess','Calendly bookings','video']]:[]);if(!nav.some(n=>n[0]===PAGE)&&!(PAGE==='person'&&(ME.role==='admin'||ME.role==='cx')))PAGE=(nav[0]&&nav[0][0])||'over';
  $('nav').innerHTML=nav.map(n=>`<a class="${n[0]===PAGE?'on':''}" tabindex="0" onclick="go('${n[0]}')">${ic(n[2])}${n[1]}</a>`).join('');$('bil').innerHTML=canBI()?`<a tabindex="0" onclick="openBI()">${ic('up')}Call system</a><small>Opens the BI and AI dashboard</small>`:'';$('dt').textContent=fd(now())+', '+ft(now());
  whoBtn('who');{const nf=mine().filter(l=>!l.paidD&&leaks(l).length).length;$('bell').innerHTML=ic('bell')+(nf?`<span class="n">${nf>99?'99+':nf}</span>`:'');$('thm').innerHTML=ic(document.documentElement.dataset.theme==='dark'?'sun':'moon')}
  $('pg').innerHTML=(PAGES[PAGE]||PAGES.over)();
@@ -414,6 +414,7 @@ PAGES.over=()=>{const r=ME.role,ls=mine(),admin=r==='admin'||r==='cx';const hot=
  else if(r==='ea'){k=kpi(ls.filter(l=>stage(l)==='Committed to pay').length,'Committed to pay','',"go('prom')")+kpi(ls.filter(l=>l.promise&&l.promise<TODAY&&!l.paidD&&stage(l)!=='Old lead').length,'Missed commitments','Pay-by date passed',"go('prom')",R)+kpi(ls.filter(l=>l.promise&&dd(l.promise,TODAY)===0&&!l.paidD).length,'Due today','',"go('prom')",A)+kpi(ls.filter(l=>l.paidD).length,'Enrolled','My sealed deals',"go('enr')",G)}
  else if(r==='cc'){k=kpi(ls.filter(l=>stage(l)==='Clarity record not updated').length,'Clarity records to update','Mark attended, no-show or rescheduled',"go('sess')",R)+kpi(ls.filter(l=>l.paidD).length,'Enrolled from my sessions','My sealed deals',"go('enr')",G)+kpi(ls.filter(l=>l.promise&&!l.paidD).length,'Committed, waiting','',"go('book')",A)+kpi(ls.filter(l=>l.promise&&l.promise<TODAY&&!l.paidD&&stage(l)!=='Old lead').length,'Missed commitments','Pay-by date passed',"go('book')",R)}
  else if(r==='alex'){const up=ls.filter(l=>l.clarityD&&dd(l.clarityD,TODAY)>=0&&dd(l.clarityD,TODAY)<=1&&!l.paidD);k=kpi(up.length,'Sessions to confirm','Today and tomorrow',"go('sess')")+kpi(ls.filter(l=>stage(l)==='Clarity record not updated').length,'Waiting on consultant','Attendance not marked',"go('sess')",R)}
+ else if(r==='bi'){return head('BI and AI Call System','You have access to the Amdari Call System, recordings, queues, and webhook logs.',`<button class="btn gold" onclick="openBI()">${ic('up','sm')}Open Call system</button>`)+`<div class="card"><h3>Amdari Call System</h3><p class="sub" style="margin:6px 0 14px">Open the BI &amp; AI dashboard to view live calls, recordings, queue status, follow-ups, webhooks, and setup rules.</p><button class="btn" onclick="openBI()">${ic('up','sm')}Open Call system</button></div>`}
  const wl=worklist(ls);
  const sim=admin?`<button class="btn gold" onclick="simM()">${ic('spark','sm')}Simulate a new lead</button>`:'';
  let funnel='';
@@ -1263,6 +1264,9 @@ document.addEventListener('change', e => {
 
 GEN++;
 render();
+if (ME.role === 'bi') {
+  openBI();
+}
 
 return function unmount() {
   biCtrl.stop();
