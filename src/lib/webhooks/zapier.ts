@@ -172,6 +172,50 @@ function detectEventType(payload: Record<string, unknown>): string {
   return 'form.submitted';
 }
 
+const KNOWN_ZAPIER_KEYS_LOWER = new Set([
+  'event', 'event_type', 'eventtype', 'type', 'secret',
+  'first', 'firstname', 'first_name', 'first name',
+  'last', 'lastname', 'last_name', 'last name',
+  'fullname', 'full_name', 'name', 'lead_name',
+  'email', 'lead_email',
+  'phone', 'phonenumber', 'phone_number', 'whatsapp',
+  'leadid', 'lead_id', 'id',
+  'region', 'territory', 'country', 'location',
+  'source', 'src', 'formname', 'form_name',
+  'careerpath', 'path', 'career path',
+  'visa', 'sponsorship', 'needssponsorship', 'needs_sponsorship',
+  'techtraining', 'tech_training', 'had_tech_training', 'knowledge',
+  'helpneeded', 'help_needed', 'help_wanted', 'help', 'challenge',
+  'bestcalltime', 'best_call_time', 'besttimetocall', 'preferredcalltime',
+  'contactmethod', 'contact_method', 'preferredcontactmethod', 'preferredcontact',
+  'wantsclarity', 'wants_clarity', 'wantsclaritysession',
+  'earn', 'affordability', 'timeline', 'intent', 'interest', 'reason',
+  'discovery', 'campaign', 'interests', 'helpwith', 'comment', 'notes',
+  'consent', 'callconsent', 'consentwording', 'consent_wording', 'consentat', 'consent_at', 'consentsource', 'consent_source',
+  'claritydate', 'calendlytime', 'scheduledat', 'start_time', 'cc', 'consultant',
+  'paymentid', 'payment_id', 'stripepaymentid', 'invoiceid', 'invoice_id',
+  'product', 'programme', 'prog', 'program', 'currency', 'cur',
+  'totalamount', 'tot', 'amount', 'amountpaid', 'amt', 'instalments', 'n', 'cohort',
+  'cumulativeamountpaid', 'refundamount', 'amountrefunded', 'fullrefund',
+  'failuremessage', 'failure_message', 'error', 'paymentstatus', 'status', 'paidat',
+  'calloutcome', 'aioutcome', 'transcript', 'calltype', 'calledat', 'callid', 'duration', 'hasrecording',
+]);
+
+function extractOtherAnswers(payload: Record<string, unknown>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [rawKey, rawVal] of Object.entries(payload)) {
+    const key = rawKey.trim();
+    if (!key) continue;
+    if (KNOWN_ZAPIER_KEYS_LOWER.has(key.toLowerCase())) continue;
+    if (rawVal === undefined || rawVal === null) continue;
+    const str =
+      typeof rawVal === 'object' ? JSON.stringify(rawVal) : String(rawVal).trim();
+    if (!str) continue;
+    out[key] = str;
+  }
+  return out;
+}
+
 function round2(n: number): number {
   return Math.round(n * 100) / 100;
 }
@@ -744,31 +788,68 @@ export async function processZapierWebhook(
   }
 
   // Default: form.submitted / lead.created — deduplicate returning leads cleanly
-  if (lead) {
-    const patchPath = pickStr(rawPayload, ['careerPath', 'path', 'Career Path']);
-    const patchVisa = pickStr(rawPayload, ['visa', 'sponsorship']);
-    const patchTimeline = pickStr(rawPayload, ['timeline']);
-    const patchEarn = pickStr(rawPayload, ['earn', 'affordability']);
-    const patchComment = pickStr(rawPayload, ['comment', 'notes', 'challenge']);
-    const patchCountry = pickStr(rawPayload, ['country', 'Country']);
+  const incomingFields: Array<[string, keyof CrmLead, string]> = [
+    ['Career path', 'path', pickStr(rawPayload, ['careerPath', 'path', 'Career Path'])],
+    ['Needs sponsorship', 'visa', pickStr(rawPayload, ['needsSponsorship', 'needs_sponsorship', 'visa', 'sponsorship'])],
+    ['Tech training', 'knowledge', pickStr(rawPayload, ['techTraining', 'tech_training', 'had_tech_training', 'knowledge'])],
+    ['Help needed', 'help', pickStr(rawPayload, ['helpNeeded', 'help_needed', 'help_wanted', 'help', 'challenge'])],
+    ['Best call time', 'bestCallTime', pickStr(rawPayload, ['bestCallTime', 'best_call_time', 'bestTimeToCall', 'preferredCallTime'])],
+    ['Contact method', 'contactMethod', pickStr(rawPayload, ['contactMethod', 'contact_method', 'preferredContactMethod', 'preferredContact'])],
+    ['Wants Clarity', 'wantsClarity', pickStr(rawPayload, ['wantsClarity', 'wants_clarity', 'wantsClaritySession'])],
+    ['Timeline', 'timeline', pickStr(rawPayload, ['timeline'])],
+    ['Affordability', 'earn', pickStr(rawPayload, ['earn', 'affordability'])],
+    ['Country', 'country', pickStr(rawPayload, ['country', 'Country'])],
+    ['Discovery', 'discovery', pickStr(rawPayload, ['discovery', 'campaign'])],
+    ['Intent', 'intent', pickStr(rawPayload, ['intent', 'interest'])],
+    ['Reason', 'reason', pickStr(rawPayload, ['reason'])],
+  ];
+  const incomingOther = extractOtherAnswers(rawPayload);
 
-    if (patchPath && !lead.path) lead.path = patchPath;
-    if (patchVisa && !lead.visa) lead.visa = patchVisa;
-    if (patchTimeline && !lead.timeline) lead.timeline = patchTimeline;
-    if (patchEarn && !lead.earn) lead.earn = patchEarn;
-    if (patchCountry && !lead.country) lead.country = patchCountry;
+  if (lead) {
+    const patchComment = pickStr(rawPayload, ['comment', 'notes']);
+    const historyDiffs: string[] = [];
+
+    for (const [label, key, nextVal] of incomingFields) {
+      if (!nextVal) continue;
+      const prevVal = String((lead[key] as unknown) ?? '').trim();
+      if (prevVal && prevVal !== nextVal) {
+        historyDiffs.push(`${label}: "${prevVal}" → "${nextVal}"`);
+      }
+      (lead as unknown as Record<string, unknown>)[key] = nextVal;
+    }
+
     if (patchComment) {
       lead.comment = lead.comment ? `${lead.comment} | ${patchComment}` : patchComment;
     }
-    if (phone && !lead.phone) {
-      lead.phone = phone;
-      lead.phoneNorm = normPhone(phone);
+    if (phone) {
+      if (lead.phone && normPhone(lead.phone) !== normPhone(phone)) {
+        historyDiffs.push(`Phone: "${lead.phone}" → "${phone}"`);
+      }
+      if (!lead.phone || normPhone(lead.phone) !== normPhone(phone)) {
+        lead.phone = phone;
+        lead.phoneNorm = normPhone(phone);
+      }
     }
+
+    if (Object.keys(incomingOther).length > 0) {
+      const mergedOther = { ...(lead.otherAnswers || {}) };
+      for (const [k, v] of Object.entries(incomingOther)) {
+        const prev = mergedOther[k];
+        if (prev && prev !== v) {
+          historyDiffs.push(`Other (${k}): "${prev}" → "${v}"`);
+        }
+        mergedOther[k] = v;
+      }
+      lead.otherAnswers = mergedOther;
+    }
+
     lead.lastD = nowIso;
     lead.events.push({
       d: nowIso,
       who: 'Zapier → CRM',
-      txt: `Filled in a repeat form (${src}). Matched and merged onto ${lead.id}`,
+      txt:
+        `Filled in a repeat form (${src}). Matched and merged onto ${lead.id}` +
+        (historyDiffs.length ? `. Previous answers kept: ${historyDiffs.join('; ')}` : ''),
     });
 
     if (src !== 'Clarity Calendly' && !lead.clarityD && !lead.welcomeEmailSentAt) {
@@ -852,14 +933,19 @@ export async function processZapierWebhook(
     attendance: '',
     callStatus: '',
     path: pickStr(rawPayload, ['careerPath', 'path', 'Career Path']),
-    visa: pickStr(rawPayload, ['visa', 'sponsorship']),
+    visa: pickStr(rawPayload, ['needsSponsorship', 'needs_sponsorship', 'visa', 'sponsorship']),
     earn: pickStr(rawPayload, ['earn', 'affordability']),
     timeline: pickStr(rawPayload, ['timeline']),
     intent: pickStr(rawPayload, ['intent', 'interest']),
     reason: pickStr(rawPayload, ['reason']),
-    knowledge: pickStr(rawPayload, ['knowledge']),
+    knowledge: pickStr(rawPayload, ['techTraining', 'tech_training', 'had_tech_training', 'knowledge']),
     discovery: pickStr(rawPayload, ['discovery', 'campaign']),
-    challenge: pickStr(rawPayload, ['challenge', 'help']),
+    challenge: pickStr(rawPayload, ['challenge']),
+    help: pickStr(rawPayload, ['helpNeeded', 'help_needed', 'help_wanted', 'help', 'challenge']),
+    bestCallTime: pickStr(rawPayload, ['bestCallTime', 'best_call_time', 'bestTimeToCall', 'preferredCallTime']),
+    contactMethod: pickStr(rawPayload, ['contactMethod', 'contact_method', 'preferredContactMethod', 'preferredContact']),
+    wantsClarity: pickStr(rawPayload, ['wantsClarity', 'wants_clarity', 'wantsClaritySession']),
+    otherAnswers: Object.keys(incomingOther).length > 0 ? incomingOther : undefined,
     int: interestList,
     pay: '',
     createdD: nowIso,

@@ -152,6 +152,10 @@ export interface CrmLead {
   session?: string;
   challenge?: string;
   help?: string;
+  bestCallTime?: string;
+  contactMethod?: string;
+  wantsClarity?: string;
+  otherAnswers?: Record<string, string>;
   int?: string[];
   pay: string;
   createdD: string;
@@ -174,6 +178,8 @@ export interface CrmLead {
   cc: string;
   ea: string;
   tag: '' | 'Hot' | 'Warm' | 'Cold';
+  quality?: 'Qualified' | 'Not qualified' | '';
+  nextActionDate?: string | null;
   promise: string | null;
   paidD: string | null;
   lastD: string;

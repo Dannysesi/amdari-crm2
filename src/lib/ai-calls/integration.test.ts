@@ -531,3 +531,103 @@ test('Mailgun welcome email builds EU/NA booking links and skips Clarity Calendl
     else process.env.MAILGUN_WELCOME_ENABLED = prevEnabled;
   }
 });
+
+test('Job Lab new questions reuse visa/knowledge/help, capture otherAnswers, keep history, and do not book Clarity', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'crm-joblab-fields-'));
+  const tmpDb = path.join(tmpDir, 'crm.json');
+  const prevBackend = process.env.STORAGE_BACKEND;
+  const prevPath = process.env.CRM_LOCAL_DB_PATH;
+  const prevDispatch = process.env.AI_CALLS_DISPATCH;
+  process.env.STORAGE_BACKEND = 'local';
+  process.env.CRM_LOCAL_DB_PATH = tmpDb;
+  process.env.AI_CALLS_DISPATCH = 'off';
+
+  try {
+    await fs.writeFile(
+      tmpDb,
+      JSON.stringify({ leads: [], users: [], campaigns: [], webhooks: [], settings: null }),
+      'utf8'
+    );
+
+    const r1 = await processZapierWebhook({
+      event: 'form.submitted',
+      firstName: 'Kemi',
+      lastName: 'Ojo',
+      email: 'kemi.joblab@example.com',
+      phone: '+447700900321',
+      source: 'Job Lab',
+      region: 'EU',
+      needsSponsorship: 'Yes, Student Visa',
+      techTraining: 'No prior training',
+      helpNeeded: 'Portfolio and interview prep',
+      bestCallTime: 'Evening 6-8pm',
+      contactMethod: 'WhatsApp',
+      wantsClarity: 'yes',
+      linkedinUrl: 'https://linkedin.com/in/kemi-ojo',
+      currentRole: 'Operations Coordinator',
+    });
+
+    assert.equal(r1.action, 'created');
+    // Reuses existing CRM fields (visa, knowledge, help) with no duplicates
+    assert.equal(r1.lead.visa, 'Yes, Student Visa');
+    assert.equal(r1.lead.knowledge, 'No prior training');
+    assert.equal(r1.lead.help, 'Portfolio and interview prep');
+    assert.equal('needsSponsorship' in r1.lead, false);
+    assert.equal('techTraining' in r1.lead, false);
+    assert.equal('helpNeeded' in r1.lead, false);
+    // Saves new Job Lab fields
+    assert.equal(r1.lead.bestCallTime, 'Evening 6-8pm');
+    assert.equal(r1.lead.contactMethod, 'WhatsApp');
+    assert.equal(r1.lead.wantsClarity, 'yes');
+    // wantsClarity=yes does NOT book Clarity
+    assert.equal(r1.lead.clarityD, null);
+    assert.notEqual(r1.lead.calendly, 'on');
+    // Unrecognized fields stored under otherAnswers
+    assert.deepEqual(r1.lead.otherAnswers, {
+      linkedinUrl: 'https://linkedin.com/in/kemi-ojo',
+      currentRole: 'Operations Coordinator',
+    });
+
+    // Repeat submission: updates non-blank answers, preserves history, blank answers never erase
+    const r2 = await processZapierWebhook({
+      event: 'form.submitted',
+      email: 'kemi.joblab@example.com',
+      source: 'Job Lab',
+      needs_sponsorship: '',
+      had_tech_training: 'Completed a short bootcamp',
+      help_wanted: '',
+      bestCallTime: 'Afternoon 2-4pm',
+      contactMethod: '',
+      wantsClarity: 'yes',
+      currentRole: 'Senior Ops Coordinator',
+      portfolioLink: 'https://github.com/kemiojo',
+    });
+
+    assert.equal(r2.action, 'merged_existing');
+    // Blank incoming values preserved old answers
+    assert.equal(r2.lead.visa, 'Yes, Student Visa');
+    assert.equal(r2.lead.help, 'Portfolio and interview prep');
+    assert.equal(r2.lead.contactMethod, 'WhatsApp');
+    // Non-blank incoming values updated
+    assert.equal(r2.lead.knowledge, 'Completed a short bootcamp');
+    assert.equal(r2.lead.bestCallTime, 'Afternoon 2-4pm');
+    assert.deepEqual(r2.lead.otherAnswers, {
+      linkedinUrl: 'https://linkedin.com/in/kemi-ojo',
+      currentRole: 'Senior Ops Coordinator',
+      portfolioLink: 'https://github.com/kemiojo',
+    });
+    // Previous values kept in history
+    const lastEvent = r2.lead.events[r2.lead.events.length - 1];
+    assert.equal(lastEvent.txt.includes('Tech training: "No prior training" → "Completed a short bootcamp"'), true);
+    assert.equal(lastEvent.txt.includes('Best call time: "Evening 6-8pm" → "Afternoon 2-4pm"'), true);
+    assert.equal(lastEvent.txt.includes('Other (currentRole): "Operations Coordinator" → "Senior Ops Coordinator"'), true);
+  } finally {
+    if (prevBackend === undefined) delete process.env.STORAGE_BACKEND;
+    else process.env.STORAGE_BACKEND = prevBackend;
+    if (prevPath === undefined) delete process.env.CRM_LOCAL_DB_PATH;
+    else process.env.CRM_LOCAL_DB_PATH = prevPath;
+    if (prevDispatch === undefined) delete process.env.AI_CALLS_DISPATCH;
+    else process.env.AI_CALLS_DISPATCH = prevDispatch;
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
